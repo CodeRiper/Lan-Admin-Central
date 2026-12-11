@@ -6,10 +6,6 @@
 
 [Visit the product website](https://coderiper.github.io/Lan-Admin-Central/) · [Download the latest Windows build](https://github.com/CodeRiper/Lan-Admin-Central/releases/latest) · [Browse all features](https://coderiper.github.io/Lan-Admin-Central/features.html)
 
-![Illustrative LAN Admin Central dashboard preview using fictional sample device data](docs/assets/dashboard-preview.svg)
-
-> **Preview note:** The images in this README and on the website are illustrative interface previews made with fictional sample data. They are not captured screenshots of the running application. They show the product layout and workflow without exposing real organization devices.
-
 LAN Admin Central brings network discovery, device inventory, and selected remote support actions into one Windows desktop workspace. It is designed for IT administrators working on networks they own or are explicitly authorized to manage.
 
 ## Product pages
@@ -47,10 +43,6 @@ LAN Admin Central brings network discovery, device inventory, and selected remot
 - Browse authorized Windows administrative shares in File Explorer and send Wake-on-LAN packets.
 
 The application does **not** provide remote desktop, screen viewing, or unattended remote control of a user's desktop.
-
-## Quick Command preview
-
-![Illustrative Quick Command interface with fictional app inventory and sample web address](docs/assets/quick-command-preview.svg)
 
 Quick Command supports selected app-launch, close, browser, URL/search, and text workflows. Visible windows require an interactive signed-in user on the target. Browser settings, website behavior, and policy can block autoplay; the application can request autoplay but cannot guarantee video playback.
 

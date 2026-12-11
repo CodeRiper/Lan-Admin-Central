@@ -9,3 +9,29 @@
 @media(max-width:700px){.wrap{width:min(var(--content),calc(100% - 32px))}.site-header{height:68px}.brand{font-size:15px}.brand-mark{width:35px;height:35px}.menu-toggle{display:block}.nav-cta{display:none}.nav-links{display:none;position:absolute;left:16px;right:16px;top:62px;padding:12px;background:#fff;border:1px solid var(--line);border-radius:15px;box-shadow:var(--shadow);align-items:stretch;gap:0}.nav-links.open{display:flex;flex-direction:column}.nav-links a{padding:12px 10px;border-radius:9px}.nav-links a:hover{background:#f1f7f4}.hero{padding:58px 0 48px}.hero h1{letter-spacing:-2px}.hero-copy{font-size:16px}.hero-visual{transform:none}.float-tag{right:8px;bottom:-12px}.trust-row{gap:15px 22px;justify-content:flex-start}.section{padding:65px 0}.feature-grid,.split,.detail-grid{grid-template-columns:1fr}.split-media{order:2}.steps{grid-template-columns:1fr 1fr}.cta-band{padding:31px 25px;align-items:flex-start;flex-direction:column}.footer-row{flex-direction:column}.showcase{padding:15px}.page-hero{padding:54px 0 42px}}
 @media(max-width:430px){.steps{grid-template-columns:1fr}.hero-actions .button{width:100%}.hero h1{font-size:42px}.trust-row{font-size:10px}}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}*,*:before,*:after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}.reveal{opacity:1;transform:none}}
+.theme-toggle{display:inline-grid;place-items:center;flex:0 0 42px;width:42px;height:42px;border:1px solid #dfe7ee;border-radius:12px;background:#fff;color:#26384d;font-size:20px;cursor:pointer;transition:transform .2s,background .2s,border-color .2s}.theme-toggle:hover{transform:translateY(-2px);background:#f1f7f4}.nav{gap:14px}.brand{margin-right:auto}
+html[data-theme="dark"]{color-scheme:dark;--ink:#e7eef7;--muted:#aab9ca;--line:#293b50;--paper:#0c1725;--white:#122136;--green:#83dfbb;--shadow:0 24px 60px rgba(0,0,0,.32)}
+html[data-theme="dark"] body{background:#0c1725;color:var(--ink)}
+html[data-theme="dark"] .site-header{background:rgba(11,22,36,.9);border-color:#26384b}
+html[data-theme="dark"] .brand small,html[data-theme="dark"] .nav-links a{color:#a9bacb}
+html[data-theme="dark"] .nav-links a:hover,html[data-theme="dark"] .nav-links a[aria-current=page]{color:#8de7c2}
+html[data-theme="dark"] .theme-toggle,html[data-theme="dark"] .menu-toggle{background:#17283d;border-color:#31475f;color:#e9f1f9}
+html[data-theme="dark"] .theme-toggle:hover,html[data-theme="dark"] .menu-toggle:hover{background:#20364d}
+html[data-theme="dark"] .trust-strip,html[data-theme="dark"] .section-white{background:#101d2d;border-color:#293b50}
+html[data-theme="dark"] .trust-row,html[data-theme="dark"] .section-head p,html[data-theme="dark"] .split-copy p{color:#aab9ca}
+html[data-theme="dark"] .section-head h2,html[data-theme="dark"] .section-title,html[data-theme="dark"] .split-copy h2,html[data-theme="dark"] .feature-card h3,html[data-theme="dark"] .detail-card h2{color:#eaf1f8}
+html[data-theme="dark"] .feature-card,html[data-theme="dark"] .detail-card,html[data-theme="dark"] .spec-table{background:#142338;border-color:#2a3e55;color:#e7eef7}
+html[data-theme="dark"] .feature-card p,html[data-theme="dark"] .detail-card p,html[data-theme="dark"] .detail-card li{color:#adbdce}
+html[data-theme="dark"] .feature-card:hover{border-color:#3d725f;box-shadow:0 18px 40px #0005}
+html[data-theme="dark"] .check-list li{color:#c4d0dc}
+html[data-theme="dark"] .spec-table th,html[data-theme="dark"] .spec-table td{border-color:#2a3e55;color:#d9e3ed}
+html[data-theme="dark"] .spec-table th{background:#193447;color:#9de5c8}
+html[data-theme="dark"] .note{background:#30291d;border-color:#d8a056;color:#f0d6ad}
+html[data-theme="dark"] .tip{background:#182944;border-color:#7098e3;color:#ccdaf1}
+html[data-theme="dark"] .button-light{background:#1a2d43;color:#eaf1f8;border-color:#344a63}
+html[data-theme="dark"] .button-light:hover{background:#223a54}
+html[data-theme="dark"] .nav-links{background:#142338;border-color:#2a3e55}
+html[data-theme="dark"] .nav-links a:hover{background:#1c334a}
+html[data-theme="dark"] .showcase{background:#101d2d}
+@media(max-width:700px){.theme-toggle,.menu-toggle{flex-basis:38px;width:38px;height:38px}.nav{gap:8px}.brand{gap:8px}.nav-links{top:62px}}
+.hero-grid{grid-template-columns:1fr}.hero-copy-block{max-width:820px;margin:0 auto;text-align:center}.hero-copy{margin-left:auto;margin-right:auto}.hero-actions{justify-content:center}
