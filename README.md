@@ -6,12 +6,17 @@
 
 [Visit the product website](https://coderiper.github.io/Lan-Admin-Central/) · [Download the latest Windows build](https://github.com/CodeRiper/Lan-Admin-Central/releases/latest) · [Browse all features](https://coderiper.github.io/Lan-Admin-Central/features.html)
 
+![Real LAN Admin Central inventory screen with fictionalized device identifiers](docs/assets/app-device-inventory.png)
+
+These are real captures of LAN Admin Central. Network addresses, hostnames, usernames, MAC addresses, local profile paths, and target labels were replaced with fictional demo values before publication. See the [full screenshot gallery](https://coderiper.github.io/Lan-Admin-Central/screenshots.html).
+
 LAN Admin Central brings network discovery, device inventory, and selected remote support actions into one Windows desktop workspace. It is designed for IT administrators working on networks they own or are explicitly authorized to manage.
 
 ## Product pages
 
 - [Overview and download](https://coderiper.github.io/Lan-Admin-Central/)
 - [Features and platform requirements](https://coderiper.github.io/Lan-Admin-Central/features.html)
+- [Application screenshots](https://coderiper.github.io/Lan-Admin-Central/screenshots.html)
 - [How the workflow works](https://coderiper.github.io/Lan-Admin-Central/workflow.html)
 - [Security and privacy notes](https://coderiper.github.io/Lan-Admin-Central/security.html)
 
@@ -45,6 +50,17 @@ LAN Admin Central brings network discovery, device inventory, and selected remot
 The application does **not** provide remote desktop, screen viewing, or unattended remote control of a user's desktop.
 
 Quick Command supports selected app-launch, close, browser, URL/search, and text workflows. Visible windows require an interactive signed-in user on the target. Browser settings, website behavior, and policy can block autoplay; the application can request autoplay but cannot guarantee video playback.
+
+<details>
+<summary>More sanitized application screenshots</summary>
+
+![Quick Command window with fictional target and app values](docs/assets/app-quick-command.png)
+
+![Computer Management console with demo target label](docs/assets/app-computer-management.png)
+
+![Empty LAN Admin Central state with a mock subnet and operator](docs/assets/app-empty-state.png)
+
+</details>
 
 ## How the workflow works
 
