@@ -1,0 +1,25 @@
+[package]
+name = "lan-admin-central"
+version = "0.4.9"
+edition = "2021"
+rust-version = "1.75"
+
+[workspace]
+
+[[bin]]
+name = "lan-admin-central"
+path = "main.rs"
+
+
+
+
+[dependencies]
+eframe = "0.29"
+chrono = "0.4"
+if-addrs = "0.13"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

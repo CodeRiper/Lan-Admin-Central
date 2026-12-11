@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="LAN Admin Central is a Windows-first desktop utility for discovering and administering authorized LAN devices.">
+  <title>LAN Admin Central by Kash</title>
+  <style>
+    :root { color-scheme: dark; --bg:#0b1220; --panel:#121d30; --text:#edf4ff; --muted:#a8b7ce; --accent:#6ee7c2; --line:#263750; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:radial-gradient(ellipse at top,#142643 0,var(--bg) 55%); color:var(--text); font:16px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif; }
+    main { width:min(920px,calc(100% - 32px)); margin:0 auto; padding:72px 0; }
+    .eyebrow { color:var(--accent); font-weight:700; letter-spacing:.12em; text-transform:uppercase; font-size:.78rem; }
+    h1 { max-width:760px; font-size:clamp(2.5rem,7vw,5rem); line-height:1.03; margin:.5rem 0 1rem; }
+    .lead { max-width:700px; color:var(--muted); font-size:1.2rem; }
+    .actions { display:flex; gap:12px; flex-wrap:wrap; margin:28px 0 46px; }
+    a.button { display:inline-block; border-radius:10px; padding:12px 18px; text-decoration:none; font-weight:700; background:var(--accent); color:#06251d; }
+    a.secondary { background:transparent; color:var(--text); border:1px solid var(--line); }
+    section { border-top:1px solid var(--line); padding:28px 0; }
+    h2 { margin:0 0 12px; font-size:1.35rem; }
+    ul { color:var(--muted); padding-left:22px; }
+    .notice { border:1px solid #536347; background:#19271f; border-radius:12px; padding:16px 18px; color:#d8e9d7; }
+    footer { color:var(--muted); font-size:.9rem; padding-top:20px; }
+  </style>
+</head>
+<body>
+<main>
+  <div class="eyebrow">A desktop tool by Kash</div>
+  <h1>LAN Admin Central</h1>
+  <p class="lead">Discover, inspect, and administer authorized Windows LAN devices from one desktop app.</p>
+  <div class="actions">
+    <a class="button" href="https://github.com/CodeRiper/Lan-Admin-Central/releases/latest">Download latest Windows build</a>
+    <a class="button secondary" href="https://github.com/CodeRiper/Lan-Admin-Central">View source on GitHub</a>
+  </div>
+  <section>
+    <h2>What it does</h2>
+    <ul>
+      <li>Scan local IPv4 networks and review discovered devices.</li>
+      <li>Collect system, application, service, process, and event information where permitted.</li>
+      <li>Run selected remote maintenance actions, launch or close applications, and export inventory.</li>
+    </ul>
+  </section>
+  <section>
+    <h2>Windows-first requirements</h2>
+    <p>Designed for 64-bit Windows 10 and Windows 11. Remote operations depend on Windows credentials, permissions, routing, firewall rules, and services on each target. An online scan result does not guarantee remote management access.</p>
+  </section>
+  <section>
+    <div class="notice"><strong>Authorized use only.</strong> Use this software only on devices and networks you own or have explicit permission to administer. Some actions can interrupt users or change files and system state.</div>
+  </section>
+  <footer>LAN Admin Central by Kash · <a href="https://github.com/CodeRiper/Lan-Admin-Central/issues" style="color:var(--accent)">Report an issue</a></footer>
+</main>
+</body>
+</html>

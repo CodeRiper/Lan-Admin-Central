@@ -1,0 +1,19 @@
+# Rust build output
+/target/
+/target-*/
+**/target/
+**/target-*/
+
+# Local data and diagnostics
+*.log
+*.tmp
+*.bak
+.env
+.env.*
+
+# Windows/editor files
+Thumbs.db
+Desktop.ini
+.DS_Store
+.vscode/
+.idea/
