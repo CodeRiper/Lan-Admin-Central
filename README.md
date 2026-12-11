@@ -33,7 +33,8 @@ LAN Admin Central brings network discovery, device inventory, and selected remot
 
 - Collect system details and logged-in user/session information where permitted.
 - Inventory installed programs and review running processes.
-- Inspect services and event logs.
+- Inspect services and event logs, or open Windows management consoles.
+- Run a Remote PowerShell command after confirmation when the account and target policy allow it.
 - Diagnose connectivity and management access.
 
 ### Run authorized support actions
@@ -65,7 +66,7 @@ An online scan result means the device responded to discovery. It does not prove
 
 ## Requirements
 
-- 64-bit Windows 10 or Windows 11 for the desktop app.
+- 64-bit Windows 11 is recommended. The app is also built for 64-bit Windows 10, but standard Windows 10 support ended on October 14, 2025 for most editions. Use Windows 10 only if your exact edition remains covered by your organization's lifecycle plan or an applicable security-update program; see [Microsoft's support notice](https://support.microsoft.com/en-us/windows/deployment/updates-lifecycle/windows-10-support-has-ended-on-october-14-2025).
 - Network reachability to the devices being managed.
 - Target-side accounts, firewall rules, services, and permissions appropriate to each operation. Some actions require administrator rights and Windows features such as SMB, RPC, Task Scheduler, or WinRM.
 - Rust 1.75 or newer and the MSVC toolchain to build from source.
