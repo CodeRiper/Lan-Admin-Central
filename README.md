@@ -1,32 +1,84 @@
 # LAN Admin Central
 
-**Discover, inspect, and administer authorized Windows LAN devices from one desktop app.**
+### A clearer way to discover, inspect, and administer authorized LAN devices.
 
-LAN Admin Central is a Windows-first network inventory and administration utility written in Rust. It helps an IT administrator find devices on a local network, review their status, and run selected remote support and maintenance actions.
+**By Akash J. · Windows-first desktop application · Rust**
 
-> Use this software only on systems and networks you own or are explicitly authorized to administer. Remote actions can change or interrupt a computer. Review each action and target before running it.
+[Visit the product website](https://coderiper.github.io/Lan-Admin-Central/) · [Download the latest Windows build](https://github.com/CodeRiper/Lan-Admin-Central/releases/latest) · [Browse all features](https://coderiper.github.io/Lan-Admin-Central/features.html)
 
-## Download
+![Illustrative LAN Admin Central dashboard preview using fictional sample device data](docs/assets/dashboard-preview.svg)
 
-Download the latest Windows x64 build from [GitHub Releases](https://github.com/CodeRiper/Lan-Admin-Central/releases/latest). Extract the ZIP and run `lan-admin-central.exe`.
+> **Preview note:** The images in this README and on the website are illustrative interface previews made with fictional sample data. They are not captured screenshots of the running application. They show the product layout and workflow without exposing real organization devices.
 
-## Features
+LAN Admin Central brings network discovery, device inventory, and selected remote support actions into one Windows desktop workspace. It is designed for IT administrators working on networks they own or are explicitly authorized to manage.
 
-- Scan IPv4 subnets, ranges, or individual hosts; report confirmed online devices, hostnames, MAC/vendor details when available, and common open ports.
-- Review system information, installed programs, running processes, services, and event logs where the target permits access.
-- Run supported remote administration actions such as sending a message, restart/shutdown/cancel, lock, session inspection, and process management.
-- Open or close applications, run approved commands, browse authorized administrative shares, and deploy software.
-- Wake supported devices over LAN, diagnose connectivity, and export inventory to CSV.
-- Record actions and results in a local audit log. The application does not include a remote desktop or screen-viewing feature.
+## Product pages
 
-Availability depends on target operating system, credentials, firewall policy, network routing, and enabled Windows management services. A host appearing online does not mean every remote action is available.
+- [Overview and download](https://coderiper.github.io/Lan-Admin-Central/)
+- [Features and platform requirements](https://coderiper.github.io/Lan-Admin-Central/features.html)
+- [How the workflow works](https://coderiper.github.io/Lan-Admin-Central/workflow.html)
+- [Security and privacy notes](https://coderiper.github.io/Lan-Admin-Central/security.html)
+
+## What it can do
+
+### Discover and inventory
+
+- Scan IPv4 subnets, address ranges, and individual hosts.
+- Detect online hosts using reachability checks, common TCP ports, and same-LAN ARP probing where supported.
+- Display discovered hostnames, IP addresses, MAC/vendor details when available, and network service signals.
+- Review route-conflict warnings, including overlapping VPN routes.
+- Export device inventory to CSV.
+
+### Inspect target computers
+
+- Collect system details and logged-in user/session information where permitted.
+- Inventory installed programs and review running processes.
+- Inspect services and event logs.
+- Diagnose connectivity and management access.
+
+### Run authorized support actions
+
+- Send an attributed message; restart, shut down, or cancel a pending operation.
+- Lock or disconnect a session, inspect active users, and manage processes.
+- Open or close supported applications on a signed-in user's desktop.
+- Open a URL or search in a supported browser; request fullscreen/kiosk mode or YouTube autoplay.
+- Open supplied text in a supported editor and deploy selected software.
+- Browse authorized Windows administrative shares in File Explorer and send Wake-on-LAN packets.
+
+The application does **not** provide remote desktop, screen viewing, or unattended remote control of a user's desktop.
+
+## Quick Command preview
+
+![Illustrative Quick Command interface with fictional app inventory and sample web address](docs/assets/quick-command-preview.svg)
+
+Quick Command supports selected app-launch, close, browser, URL/search, and text workflows. Visible windows require an interactive signed-in user on the target. Browser settings, website behavior, and policy can block autoplay; the application can request autoplay but cannot guarantee video playback.
+
+## How the workflow works
+
+1. Choose an authorized IPv4 network, range, or host.
+2. Scan and review device status and detected management signals.
+3. Select the exact host or hosts for a task.
+4. Run an inventory or support action that your account is permitted to perform.
+5. Review per-host results and the local audit log.
+
+An online scan result means the device responded to discovery. It does not prove SMB, RPC, Task Scheduler, WinRM, or any other remote management path is enabled or permitted.
 
 ## Requirements
 
-- Windows 10 or Windows 11, 64-bit.
-- Network connectivity to the devices being managed.
-- For remote actions, an account and target configuration that permit the specific operation. Some actions require administrator rights and services or firewall rules such as SMB, RPC, Task Scheduler, or WinRM.
-- Rust 1.75 or newer with the MSVC toolchain to build from source.
+- 64-bit Windows 10 or Windows 11 for the desktop app.
+- Network reachability to the devices being managed.
+- Target-side accounts, firewall rules, services, and permissions appropriate to each operation. Some actions require administrator rights and Windows features such as SMB, RPC, Task Scheduler, or WinRM.
+- Rust 1.75 or newer and the MSVC toolchain to build from source.
+
+Some discovery and SSH functionality can also work with Linux/macOS devices, but the product is Windows-first and many remote actions are Windows-specific.
+
+## Download and run
+
+1. Download the ZIP from [GitHub Releases](https://github.com/CodeRiper/Lan-Admin-Central/releases/latest).
+2. Extract `lan-admin-central.exe` and the accompanying README.
+3. Review your organization's software approval requirements before running it.
+
+The current release binary is unsigned, so Windows may display a publisher warning. You can build it yourself from the source below.
 
 ## Build from source
 
@@ -34,19 +86,21 @@ Availability depends on target operating system, credentials, firewall policy, n
 cargo build --release
 ```
 
-The executable is written to `target\release\lan-admin-central.exe`.
+The executable is created at `target\release\lan-admin-central.exe`.
 
 ## Privacy and security
 
-- Inventory and action data are processed by the application on the administrator's computer and the selected target machines.
-- The local audit log is written under `%LOCALAPPDATA%\LanAdminCentral\audit.log`.
-- Credentials and access rights are governed by Windows and the target environment. Do not use the tool to bypass endpoint protection or organizational policy.
-- Some endpoint security products may block administrative behavior. Work with your security administrator to assess and authorize the software; do not disable protections to make an action succeed.
+- Inventory and task output are handled by the administrator's computer and the selected target systems.
+- The local audit log is stored at `%LOCALAPPDATA%\LanAdminCentral\audit.log`.
+- Credentials and rights are provided by Windows and the target environment. The app does not bypass access controls.
+- Endpoint protection or organization policy may block administrative behavior. Work with your security administrator to authorize the tool; do not disable protections to force an operation.
+- Remote actions can interrupt users or change system state. Administrative shares expose real files and may allow deletion or overwrite.
+- Redact private IPs, hostnames, usernames, credentials, and organization details from logs before sharing them publicly.
 
 ## Support
 
-Report reproducible bugs through [GitHub Issues](https://github.com/CodeRiper/Lan-Admin-Central/issues). Remove private IPs, hostnames, usernames, credentials, and company details from logs before posting.
+For bugs and usage questions, open an [issue on GitHub](https://github.com/CodeRiper/Lan-Admin-Central/issues). Do not post credentials or sensitive incident details in a public issue.
 
 ## License
 
-No license is currently included. Public visibility of this repository does not grant permission to reuse, modify, or redistribute the source. A license may be added by the author later.
+No license is currently included. Public visibility of this repository does not grant permission to reuse, modify, or redistribute the source.

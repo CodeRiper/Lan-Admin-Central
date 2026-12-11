@@ -1,53 +1,43 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="LAN Admin Central is a Windows-first desktop utility for discovering and administering authorized LAN devices.">
-  <title>LAN Admin Central by Kash</title>
-  <style>
-    :root { color-scheme: dark; --bg:#0b1220; --panel:#121d30; --text:#edf4ff; --muted:#a8b7ce; --accent:#6ee7c2; --line:#263750; }
-    * { box-sizing:border-box; }
-    body { margin:0; background:radial-gradient(ellipse at top,#142643 0,var(--bg) 55%); color:var(--text); font:16px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif; }
-    main { width:min(920px,calc(100% - 32px)); margin:0 auto; padding:72px 0; }
-    .eyebrow { color:var(--accent); font-weight:700; letter-spacing:.12em; text-transform:uppercase; font-size:.78rem; }
-    h1 { max-width:760px; font-size:clamp(2.5rem,7vw,5rem); line-height:1.03; margin:.5rem 0 1rem; }
-    .lead { max-width:700px; color:var(--muted); font-size:1.2rem; }
-    .actions { display:flex; gap:12px; flex-wrap:wrap; margin:28px 0 46px; }
-    a.button { display:inline-block; border-radius:10px; padding:12px 18px; text-decoration:none; font-weight:700; background:var(--accent); color:#06251d; }
-    a.secondary { background:transparent; color:var(--text); border:1px solid var(--line); }
-    section { border-top:1px solid var(--line); padding:28px 0; }
-    h2 { margin:0 0 12px; font-size:1.35rem; }
-    ul { color:var(--muted); padding-left:22px; }
-    .notice { border:1px solid #536347; background:#19271f; border-radius:12px; padding:16px 18px; color:#d8e9d7; }
-    footer { color:var(--muted); font-size:.9rem; padding-top:20px; }
-  </style>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0e1d30">
+  <meta name="description" content="LAN Admin Central by Akash J. — a Windows-first desktop toolkit to discover, inspect, and administer authorized LAN devices.">
+  <title>LAN Admin Central — by Akash J.</title>
+  <link rel="icon" href="./assets/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="./assets/site.css">
 </head>
 <body>
+<header class="site-header"><div class="wrap nav">
+  <a class="brand" href="./" aria-label="LAN Admin Central home"><span class="brand-mark"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 12h5m6 0h5M9 7l3-3 3 3m-6 10 3 3 3-3" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="2"/></svg></span><span>LAN Admin Central<small>BY AKASH J.</small></span></a>
+  <button class="menu-toggle" aria-label="Open navigation menu" aria-expanded="false">☰</button>
+  <nav class="nav-links" aria-label="Main navigation"><a href="./" aria-current="page">Overview</a><a href="./features.html">Features</a><a href="./workflow.html">How it works</a><a href="./security.html">Security</a></nav>
+  <a class="nav-cta" href="https://github.com/CodeRiper/Lan-Admin-Central/releases/latest">Download <span aria-hidden="true">↓</span></a>
+</div></header>
 <main>
-  <div class="eyebrow">A desktop tool by Kash</div>
-  <h1>LAN Admin Central</h1>
-  <p class="lead">Discover, inspect, and administer authorized Windows LAN devices from one desktop app.</p>
-  <div class="actions">
-    <a class="button" href="https://github.com/CodeRiper/Lan-Admin-Central/releases/latest">Download latest Windows build</a>
-    <a class="button secondary" href="https://github.com/CodeRiper/Lan-Admin-Central">View source on GitHub</a>
-  </div>
-  <section>
-    <h2>What it does</h2>
-    <ul>
-      <li>Scan local IPv4 networks and review discovered devices.</li>
-      <li>Collect system, application, service, process, and event information where permitted.</li>
-      <li>Run selected remote maintenance actions, launch or close applications, and export inventory.</li>
-    </ul>
-  </section>
-  <section>
-    <h2>Windows-first requirements</h2>
-    <p>Designed for 64-bit Windows 10 and Windows 11. Remote operations depend on Windows credentials, permissions, routing, firewall rules, and services on each target. An online scan result does not guarantee remote management access.</p>
-  </section>
-  <section>
-    <div class="notice"><strong>Authorized use only.</strong> Use this software only on devices and networks you own or have explicit permission to administer. Some actions can interrupt users or change files and system state.</div>
-  </section>
-  <footer>LAN Admin Central by Kash · <a href="https://github.com/CodeRiper/Lan-Admin-Central/issues" style="color:var(--accent)">Report an issue</a></footer>
+  <section class="hero"><div class="wrap hero-grid">
+    <div class="hero-copy-block reveal"><span class="eyebrow">Desktop network toolkit · Windows first</span><h1>More clarity across your <span>LAN.</span></h1><p class="hero-copy">Discover devices, understand their management readiness, and run authorized support actions from one focused desktop workspace.</p>
+      <div class="hero-actions"><a class="button" href="https://github.com/CodeRiper/Lan-Admin-Central/releases/latest">Get the Windows app <span aria-hidden="true">↗</span></a><a class="button button-light" href="./features.html">Explore features <span aria-hidden="true">→</span></a></div>
+      <p class="microcopy">Built by Akash J. · Rust desktop app · Windows 10/11 x64</p>
+    </div>
+    <div class="hero-visual reveal"><img src="./assets/dashboard-preview.svg" alt="Illustrative preview of the LAN Admin Central device inventory dashboard, with fictional sample devices"><div class="float-tag"><i class="float-dot"></i> Scan status and inventory at a glance</div></div>
+  </div></section>
+  <div class="trust-strip"><div class="wrap trust-row"><span><b>⌕</b> Network discovery</span><span><b>▦</b> Device inventory</span><span><b>↗</b> Remote actions</span><span><b>✓</b> Local audit trail</span></div></div>
+  <section class="section"><div class="wrap"><div class="section-head reveal"><span class="section-kicker">One workspace, practical tools</span><h2>From device discovery to follow-up.</h2><p>Bring common LAN inventory and administration tasks together. Every remote action still depends on the target’s Windows permissions and network configuration.</p></div>
+    <div class="feature-grid">
+      <article class="feature-card reveal"><span class="feature-icon"><svg viewBox="0 0 24 24" fill="none"><circle cx="10.5" cy="10.5" r="6.5" stroke="currentColor" stroke-width="2"/><path d="m16 16 4 4M10.5 7v7m-3.5-3.5h7" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></span><h3>Discover devices</h3><p>Scan IPv4 ranges and review online status, names, available network services, and hardware identifiers when detected.</p></article>
+      <article class="feature-card reveal"><span class="feature-icon"><svg viewBox="0 0 24 24" fill="none"><rect x="3" y="4" width="18" height="15" rx="2" stroke="currentColor" stroke-width="2"/><path d="M8 22h8m-4-3v3M7 8h4m-4 4h10" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></span><h3>Inspect endpoints</h3><p>Collect system information, installed applications, running processes, services, sessions, and event details where permitted.</p></article>
+      <article class="feature-card reveal"><span class="feature-icon"><svg viewBox="0 0 24 24" fill="none"><path d="M12 3v7m0 4v7M4.9 5.1l5 5m4.2 4.2 5 5M3 12h7m4 0h7M4.9 18.9l5-5m4.2-4.2 5-5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></span><h3>Support and maintain</h3><p>Use selected remote actions for messages, power, sessions, processes, applications, and software deployment.</p></article>
+    </div><p style="text-align:center;margin:30px 0 0"><a class="link-arrow" href="./features.html">See all features and requirements</a></p>
+  </div></section>
+  <section class="section section-white"><div class="wrap split"><figure class="split-media reveal showcase"><img src="./assets/quick-command-preview.svg" alt="Illustrative Quick Command preview showing application inventory, app controls, and a sample web address"><figcaption>Illustrative interface preview with fictional sample data. It is not a captured application screenshot.</figcaption></figure>
+    <div class="split-copy reveal"><span class="section-kicker">A clear operator flow</span><h2>Know what you selected. Know what happened.</h2><p>Pick a device, choose an action, and follow progress in the activity log. The tool explains that a discovered host may still reject remote management if its services, firewall, or permissions are not ready.</p><ul class="check-list"><li>Selected-host counts keep bulk scope visible.</li><li>Results distinguish completed requests from verified outcomes.</li><li>Actions and results are recorded in a local audit log.</li></ul><a class="link-arrow" href="./workflow.html">See the workflow</a></div>
+  </div></section>
+  <section class="section section-dark"><div class="wrap"><div class="section-head reveal"><span class="section-kicker">Designed for an admin’s routine</span><h2>Four steps from range to result.</h2><p>LAN Admin Central brings together repeatable discovery and support workflows.</p></div>
+    <div class="steps"><article class="step-card reveal"><h3>Choose a range</h3><p>Use My networks, enter an IPv4 subnet, or target specific addresses.</p></article><article class="step-card reveal"><h3>Scan and review</h3><p>Inspect discovered devices and their detected network-management signals.</p></article><article class="step-card reveal"><h3>Select an action</h3><p>Choose devices, then start the required inventory or maintenance task.</p></article><article class="step-card reveal"><h3>Review results</h3><p>Check per-host results and the local audit history for follow-up.</p></article></div>
+  </div></section>
+  <section class="section"><div class="wrap"><div class="cta-band reveal"><div><h2>Try LAN Admin Central</h2><p>Download the latest Windows build or explore the source and release notes.</p></div><a class="button" href="https://github.com/CodeRiper/Lan-Admin-Central/releases/latest">Open latest release <span aria-hidden="true">↗</span></a></div><p class="note" style="margin-top:24px">Authorized use only. Some operations can interrupt people or change system state. Use only on networks you are permitted to administer, and follow your organization’s security policies.</p></div></section>
 </main>
-</body>
-</html>
+<footer class="site-footer"><div class="wrap"><div class="footer-row"><a class="brand footer-brand" href="./"><span class="brand-mark"><svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="2"/><path d="M4 12h5m6 0h5M9 7l3-3 3 3m-6 10 3 3 3-3" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></span><span>LAN Admin Central<small>BY AKASH J.</small></span></a><div class="footer-links"><a href="./features.html">Features</a><a href="./workflow.html">How it works</a><a href="./security.html">Security</a><a href="https://github.com/CodeRiper/Lan-Admin-Central">GitHub</a><a href="https://github.com/CodeRiper/Lan-Admin-Central/issues">Support</a></div></div><div class="copyright">© 2026 Akash J. · Windows-first LAN inventory and administration utility.</div></div></footer>
+<script src="./assets/site.js" defer></script>
+</body></html>
