@@ -15,6 +15,42 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+thread_local! {
+    static COMMAND_CREDS: std::cell::RefCell<Option<Creds>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run an action with an optional alternate network identity. On Windows each child
+/// command gets its own LOGON_NETCREDENTIALS_ONLY logon session, keeping explicit
+/// credentials isolated from the interactive user's SMB connections and from other
+/// concurrently running target actions.
+pub fn with_credentials<T>(creds: &Creds, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Creds>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let old = self.0.take();
+            COMMAND_CREDS.with(|slot| *slot.borrow_mut() = old);
+        }
+    }
+    let old = COMMAND_CREDS.with(|slot| {
+        std::mem::replace(
+            &mut *slot.borrow_mut(),
+            if creds.is_set() {
+                Some(creds.clone())
+            } else {
+                None
+            },
+        )
+    });
+    let _restore = Restore(old);
+    f()
+}
+
+fn action_credential_name() -> String {
+    COMMAND_CREDS
+        .with(|slot| slot.borrow().as_ref().map(Creds::qualified))
+        .unwrap_or_else(identity)
+}
+
 pub const MAX_TARGETS: usize = 65536;
 pub const IS_WINDOWS: bool = cfg!(windows);
 
@@ -66,7 +102,318 @@ pub fn new_cmd(program: &str) -> Command {
     c
 }
 
+#[cfg(windows)]
+fn run_cmd_with_network_creds(cmd: Command, timeout: Duration, creds: &Creds) -> CmdOut {
+    use std::collections::BTreeMap;
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    type Handle = *mut c_void;
+    #[repr(C)]
+    struct SecurityAttributes {
+        length: u32,
+        descriptor: *mut c_void,
+        inherit: i32,
+    }
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        reserved: *mut u16,
+        desktop: *mut u16,
+        title: *mut u16,
+        x: u32,
+        y: u32,
+        x_size: u32,
+        y_size: u32,
+        x_count: u32,
+        y_count: u32,
+        fill: u32,
+        flags: u32,
+        show: u16,
+        reserved2_size: u16,
+        reserved2: *mut u8,
+        stdin: Handle,
+        stdout: Handle,
+        stderr: Handle,
+    }
+    #[repr(C)]
+    struct ProcessInfo {
+        process: Handle,
+        thread: Handle,
+        pid: u32,
+        tid: u32,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn CreateProcessWithLogonW(
+            user: *const u16,
+            domain: *const u16,
+            password: *const u16,
+            logon_flags: u32,
+            application: *const u16,
+            command_line: *mut u16,
+            creation_flags: u32,
+            environment: *mut c_void,
+            current_dir: *const u16,
+            startup: *const StartupInfoW,
+            process: *mut ProcessInfo,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreatePipe(
+            read: *mut Handle,
+            write: *mut Handle,
+            attrs: *mut SecurityAttributes,
+            size: u32,
+        ) -> i32;
+        fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            attrs: *mut SecurityAttributes,
+            creation: u32,
+            flags: u32,
+            template: Handle,
+        ) -> Handle;
+        fn ReadFile(
+            handle: Handle,
+            buffer: *mut u8,
+            count: u32,
+            read: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+        fn WaitForSingleObject(handle: Handle, millis: u32) -> u32;
+        fn GetExitCodeProcess(handle: Handle, code: *mut u32) -> i32;
+        fn TerminateProcess(handle: Handle, code: u32) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    const LOGON_NETCREDENTIALS_ONLY: u32 = 0x00000002;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    const CREATE_UNICODE_ENVIRONMENT: u32 = 0x00000400;
+    const STARTF_USESTDHANDLES: u32 = 0x00000100;
+    const HANDLE_FLAG_INHERIT: u32 = 0x00000001;
+    const GENERIC_READ: u32 = 0x80000000;
+    const FILE_SHARE_READ: u32 = 0x00000001;
+    const FILE_SHARE_WRITE: u32 = 0x00000002;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x00000080;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_TIMEOUT: u32 = 258;
+    const INFINITE: u32 = 0xFFFFFFFF;
+
+    fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+    fn quote_arg(s: &std::ffi::OsStr) -> String {
+        let value = s.to_string_lossy();
+        if !value.is_empty() && !value.chars().any(|c| c.is_whitespace() || c == '"') {
+            return value.into_owned();
+        }
+        let mut out = String::from("\"");
+        let mut slashes = 0usize;
+        for ch in value.chars() {
+            if ch == '\\' {
+                slashes += 1;
+            } else if ch == '"' {
+                out.push_str(&"\\".repeat(slashes * 2 + 1));
+                out.push('"');
+                slashes = 0;
+            } else {
+                out.push_str(&"\\".repeat(slashes));
+                slashes = 0;
+                out.push(ch);
+            }
+        }
+        out.push_str(&"\\".repeat(slashes * 2));
+        out.push('"');
+        out
+    }
+
+    let (user, domain) = if creds.domain.trim().is_empty() {
+        match creds.user.split_once('\\') {
+            Some((d, u)) => (u.trim(), d.trim()),
+            None => (creds.user.trim(), "."),
+        }
+    } else {
+        (creds.user.trim(), creds.domain.trim())
+    };
+    if user.is_empty() {
+        return CmdOut {
+            ok: false,
+            text: "alternate credential username is empty".into(),
+            timed_out: false,
+            code: None,
+        };
+    }
+    let user_w: Vec<u16> = user.encode_utf16().chain(Some(0)).collect();
+    let domain_w: Vec<u16> = domain.encode_utf16().chain(Some(0)).collect();
+    let pass_w: Vec<u16> = creds.pass.encode_utf16().chain(Some(0)).collect();
+    let program = wide(cmd.get_program());
+    let mut args = vec![quote_arg(cmd.get_program())];
+    args.extend(cmd.get_args().map(quote_arg));
+    let command_line: Vec<u16> = args.join(" ").encode_utf16().chain(Some(0)).collect();
+
+    let mut environment: Option<Vec<u16>> = None;
+    let overrides: Vec<_> = cmd.get_envs().collect();
+    if !overrides.is_empty() {
+        let mut vars: BTreeMap<String, (std::ffi::OsString, std::ffi::OsString)> =
+            std::env::vars_os()
+                .map(|(k, v)| (k.to_string_lossy().to_uppercase(), (k, v)))
+                .collect();
+        for (key, value) in overrides {
+            let map_key = key.to_string_lossy().to_uppercase();
+            if let Some(value) = value {
+                vars.insert(map_key, (key.to_os_string(), value.to_os_string()));
+            } else {
+                vars.remove(&map_key);
+            }
+        }
+        let mut block = Vec::new();
+        for (_, (key, value)) in vars {
+            block.extend(key.encode_wide());
+            block.push('=' as u16);
+            block.extend(value.encode_wide());
+            block.push(0);
+        }
+        block.push(0);
+        environment = Some(block);
+    }
+    let current_dir = cmd.get_current_dir().map(|p| wide(p.as_os_str()));
+    let current_dir_ptr = current_dir
+        .as_ref()
+        .map_or(std::ptr::null(), |s| s.as_ptr());
+
+    let mut read_pipe: Handle = std::ptr::null_mut();
+    let mut write_pipe: Handle = std::ptr::null_mut();
+    let mut security = SecurityAttributes {
+        length: std::mem::size_of::<SecurityAttributes>() as u32,
+        descriptor: std::ptr::null_mut(),
+        inherit: 1,
+    };
+    unsafe {
+        if CreatePipe(&mut read_pipe, &mut write_pipe, &mut security, 0) == 0 {
+            return CmdOut {
+                ok: false,
+                text: format!(
+                    "could not create command output pipe (Windows error {})",
+                    GetLastError()
+                ),
+                timed_out: false,
+                code: None,
+            };
+        }
+        let _ = SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0);
+        let mut nul_name: Vec<u16> = "NUL".encode_utf16().chain(Some(0)).collect();
+        let null_input = CreateFileW(
+            nul_name.as_mut_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        );
+        let mut startup: StartupInfoW = std::mem::zeroed();
+        startup.cb = std::mem::size_of::<StartupInfoW>() as u32;
+        startup.flags = STARTF_USESTDHANDLES;
+        startup.stdin = null_input;
+        startup.stdout = write_pipe;
+        startup.stderr = write_pipe;
+        let mut proc: ProcessInfo = std::mem::zeroed();
+        let created = CreateProcessWithLogonW(
+            user_w.as_ptr(),
+            domain_w.as_ptr(),
+            pass_w.as_ptr(),
+            LOGON_NETCREDENTIALS_ONLY,
+            program.as_ptr(),
+            command_line.as_ptr() as *mut u16,
+            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            environment
+                .as_mut()
+                .map_or(std::ptr::null_mut(), |e| e.as_mut_ptr() as *mut c_void),
+            current_dir_ptr,
+            &startup,
+            &mut proc,
+        );
+        let create_error = if created == 0 { GetLastError() } else { 0 };
+        let _ = CloseHandle(write_pipe);
+        if !null_input.is_null() {
+            let _ = CloseHandle(null_input);
+        }
+        if created == 0 {
+            let _ = CloseHandle(read_pipe);
+            return CmdOut {
+                ok: false,
+                text: format!(
+                    "could not start command with alternate network credentials (Windows error {})",
+                    create_error
+                ),
+                timed_out: false,
+                code: None,
+            };
+        }
+        let read_handle = read_pipe as usize;
+        let (reader_tx, reader_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let handle = read_handle as Handle;
+            let mut all = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                let mut count = 0u32;
+                if ReadFile(
+                    handle,
+                    buffer.as_mut_ptr(),
+                    buffer.len() as u32,
+                    &mut count,
+                    std::ptr::null_mut(),
+                ) == 0
+                    || count == 0
+                {
+                    break;
+                }
+                all.extend_from_slice(&buffer[..count as usize]);
+            }
+            let _ = CloseHandle(handle);
+            let _ = reader_tx.send(all);
+        });
+        let timeout_ms = timeout.as_millis().min((u32::MAX - 1) as u128) as u32;
+        let wait = WaitForSingleObject(proc.process, timeout_ms);
+        let timed_out = wait == WAIT_TIMEOUT;
+        if timed_out {
+            let _ = TerminateProcess(proc.process, 1);
+            let _ = WaitForSingleObject(proc.process, INFINITE);
+        }
+        let mut code = 1u32;
+        let _ = GetExitCodeProcess(proc.process, &mut code);
+        let _ = CloseHandle(proc.thread);
+        let _ = CloseHandle(proc.process);
+        let bytes = reader_rx
+            .recv_timeout(Duration::from_millis(1500))
+            .unwrap_or_default();
+        let mut text = String::from_utf8_lossy(&bytes).trim().to_string();
+        if timed_out {
+            text.push_str("\n(command timed out)");
+        }
+        let wait_ok = wait == WAIT_OBJECT_0 || timed_out;
+        CmdOut {
+            ok: wait_ok && !timed_out && code == 0,
+            text,
+            timed_out,
+            code: Some(code as i32),
+        }
+    }
+}
+
 pub fn run_cmd(mut cmd: Command, timeout: Duration) -> CmdOut {
+    #[cfg(windows)]
+    if let Some(creds) = COMMAND_CREDS.with(|slot| slot.borrow().clone()) {
+        return run_cmd_with_network_creds(cmd, timeout, &creds);
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -368,7 +715,7 @@ pub fn explain(raw: &str) -> Option<String> {
         || l.contains("e_accessdenied")
         || l.contains("wbem_e_access_denied")
     {
-        Some(format!("Access denied for {}. Either that account is not an administrator on the target, or Windows refused this connection method. A resolved computer name can use Kerberos in a trusted domain, while an IP usually uses NTLM. Compare `whoami` and saved `net use` sessions with any console where the command works. Workgroup local accounts can be restricted by Remote UAC; have the endpoint administrator choose an approved management identity and policy.", identity()))
+        Some(format!("Access denied for {}. Either that account is not an administrator on the target, or Windows refused this connection method. A resolved computer name can use Kerberos in a trusted domain, while an IP usually uses NTLM. Compare `whoami` and saved `net use` sessions with any console where the command works. Workgroup local accounts can be restricted by Remote UAC; have the endpoint administrator choose an approved management identity and policy.", action_credential_name()))
     } else if l.contains("system error 53")
         || l.contains("(53)")
         || l.contains("0x00000035")
@@ -1277,12 +1624,9 @@ fn open_session(ip: &str, c: &Creds, test: bool) -> Result<(), SessErr> {
             ))
         };
     }
-    // Clear any stale connection first (avoids error 1219).
-    let _ = run("net", &["use", target.as_str(), "/delete", "/y"], 10);
-    let user = format!("/user:{}", c.qualified());
-    let mut cmd = new_cmd("net");
-    cmd.arg("use").arg(&target).arg(&c.pass).arg(&user);
-    let o = run_cmd(cmd, Duration::from_secs(25));
+    // Authenticate in this action's isolated network logon session. Do not delete
+    // another user's SMB connection or put the password in a process command line.
+    let o = run("net", &["use", target.as_str()], 25);
     if o.ok {
         Ok(())
     } else if o.timed_out {
@@ -1301,13 +1645,6 @@ fn open_session(ip: &str, c: &Creds, test: bool) -> Result<(), SessErr> {
     }
 }
 
-fn close_session(ip: &str, c: &Creds) {
-    if c.is_set() {
-        let target = format!("\\\\{}\\IPC$", ip);
-        let _ = run("net", &["use", target.as_str(), "/delete", "/y"], 10);
-    }
-}
-
 fn with_session<F>(c: &Creds, ip: &str, action: &str, f: F) -> ActionResult
 where
     F: FnOnce() -> ActionResult,
@@ -1316,7 +1653,6 @@ where
         Err((m, h)) => ActionResult::new(ip, action, false, m).hint(h),
         Ok(()) => {
             let r = f();
-            close_session(ip, c);
             r
         }
     }
@@ -1326,15 +1662,14 @@ pub fn test_credentials(c: &Creds, ip: &str) -> ActionResult {
     if !IS_WINDOWS {
         return unsupported(ip, "test credentials");
     }
-    match open_session(ip, c, true) {
+    match with_credentials(c, || open_session(ip, c, true)) {
         Ok(()) => {
-            close_session(ip, c);
             ActionResult::new(
                 ip,
                 "test credentials",
                 true,
-                "RPC/SMB authentication succeeded",
-            )
+                "SMB authentication succeeded",
+            ).hint(Some("This validates SMB authentication. The target may still require separate RPC or session-query permission for actions such as Logged-in Users.".to_string()))
         }
         Err((m, h)) => ActionResult::new(ip, "test credentials", false, m).hint(h),
     }
@@ -2337,12 +2672,8 @@ fn detail_value(text: &str, label: &str) -> Option<String> {
 fn wmic_query(c: &Creds, target: &str, class: &str, props: &str) -> CmdOut {
     let mut cmd = new_cmd("wmic");
     cmd.arg(format!("/node:{}", target));
-    if c.is_set() {
-        cmd.arg(format!("/user:{}", c.qualified()));
-        cmd.arg(format!("/password:{}", c.pass));
-    }
     cmd.args(["path", class, "get", props, "/format:list"]);
-    run_cmd(cmd, Duration::from_secs(10))
+    with_credentials(c, || run_cmd(cmd, Duration::from_secs(10)))
 }
 
 /// Collect basic Linux/Unix details over SSH when the target exposes TCP/22. Uses the
@@ -2823,9 +3154,6 @@ pub fn system_details(c: &Creds, ip: &str, alt: &str) -> ActionResult {
                 let run_si = |target: &str| {
                     let mut cmd = new_cmd("systeminfo");
                     cmd.arg("/s").arg(target);
-                    if c.is_set() {
-                        cmd.arg("/u").arg(c.qualified()).arg("/p").arg(&c.pass);
-                    }
                     cmd.arg("/fo").arg("list");
                     run_cmd(cmd, Duration::from_secs(20))
                 };
@@ -3499,8 +3827,7 @@ pub fn diagnose(c: &Creds, ip: &str, target: &str) -> ActionResult {
         match open_session(ip, c, true) {
             Ok(()) => {
                 smb_ok = true;
-                close_session(ip, c);
-                lines.push(format!("{} RPC/SMB authentication", mark(true)));
+                lines.push(format!("{} SMB authentication", mark(true)));
             }
             Err((m, h)) => {
                 let h = h.unwrap_or_default();
@@ -5975,11 +6302,9 @@ pub fn open_file_manager(c: &Creds, ip: &str, target: &str) -> ActionResult {
         }
     }
     if c.is_set() {
-        let _ = run("net", &["use", share.as_str(), "/delete", "/y"], 10);
-        let user = format!("/user:{}", c.qualified());
-        let mut cmd = new_cmd("net");
-        cmd.arg("use").arg(&share).arg(&c.pass).arg(&user);
-        let o = run_cmd(cmd, Duration::from_secs(4));
+        // The action worker runs in an isolated network-credentials logon session.
+        // Avoid net.exe's /user password arguments and leave unrelated user sessions alone.
+        let o = run("net", &["use", share.as_str()], 4);
         if !o.ok {
             return ActionResult::new(ip, "file manager", false, "Could not connect to the admin share")
                 .hint(explain(&o.text).or(Some(
@@ -6015,6 +6340,32 @@ pub fn open_file_manager(c: &Creds, ip: &str, target: &str) -> ActionResult {
             .raw(o.text);
         }
     }
+    if c.is_set() {
+        // Launch a separate Explorer window from the isolated credentials process tree;
+        // ordinary ShellExecute would hand the UNC path to the operator's existing shell.
+        let ps_script = format!(
+            "Start-Process -FilePath 'explorer.exe' -ArgumentList @('/separate', '{}')",
+            share.replace('\'', "''")
+        );
+        let o = run(
+            "powershell",
+            &["-NoProfile", "-NonInteractive", "-Command", &ps_script],
+            8,
+        );
+        return if o.ok {
+            ActionResult::new(ip, "file manager", true, format!("File Manager is opening on this PC, browsing {}", share))
+                .hint(Some("Explorer was started with this host's selected network credential profile. This is the real C$ share; file changes are real.".to_string()))
+        } else {
+            ActionResult::new(ip, "file manager", false, "Could not open the admin share")
+                .hint(
+                    explain(&o.text).or(Some(
+                        "Check the target's admin share and the account's remote access rights."
+                            .to_string(),
+                    )),
+                )
+                .raw(o.text)
+        };
+    }
     let mut cmd = new_cmd("explorer.exe");
     cmd.arg(&share);
     cmd.stdin(Stdio::null())
@@ -6032,6 +6383,27 @@ pub fn open_file_manager(c: &Creds, ip: &str, target: &str) -> ActionResult {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[cfg(windows)]
+    #[test]
+    fn alternate_network_logon_runs_local_command_and_captures_output() {
+        // LOGON_NETCREDENTIALS_ONLY deliberately does not validate the remote password
+        // locally. This test checks process creation and output capture without a LAN host.
+        let creds = Creds {
+            domain: std::env::var("USERDOMAIN").unwrap_or_else(|_| ".".to_string()),
+            user: std::env::var("USERNAME").unwrap_or_else(|_| "codex-test".to_string()),
+            pass: "not-used-by-local-test".to_string(),
+        };
+        let mut cmd = new_cmd("cmd.exe");
+        cmd.args(["/d", "/c", "echo LAC_ALT_NETWORK_LOGON_OK"]);
+        let out = run_cmd_with_network_creds(cmd, Duration::from_secs(10), &creds);
+        assert!(out.ok, "{}", out.text);
+        assert!(
+            out.text.contains("LAC_ALT_NETWORK_LOGON_OK"),
+            "{}",
+            out.text
+        );
+    }
 
     #[test]
     fn run_pool_runs_work_in_parallel_and_finishes_all_items() {

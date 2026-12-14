@@ -61,7 +61,9 @@ struct App {
     filter: String,
 
     creds: Creds,
+    host_creds: HashMap<String, Creds>,
     cred_edit: Creds,
+    cred_apply_selected: bool,
     show_creds: bool,
     test_ip: String,
 
@@ -170,7 +172,9 @@ impl App {
             tab: Tab::All,
             filter: String::new(),
             creds: Creds::default(),
+            host_creds: HashMap::new(),
             cred_edit: Creds::default(),
+            cred_apply_selected: false,
             show_creds: false,
             test_ip: String::new(),
             show_msg: false,
@@ -435,7 +439,8 @@ impl App {
             ips.join(", ")
         ));
         self.log(format!("Operator: {}", ops::identity()));
-        let creds = Arc::new(self.creds.clone());
+        let default_creds = Arc::new(self.creds.clone());
+        let host_creds = Arc::new(self.host_creds.clone());
         let f = Arc::new(f);
         let tx = self.tx.clone();
         let stop = Arc::new(AtomicBool::new(false));
@@ -444,7 +449,8 @@ impl App {
         self.bulk_cancels.insert(run_id, stop.clone());
         let done_tx = self.tx.clone();
         let work: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |ip: &str| {
-            let mut r = (*f)(&*creds, ip);
+            let creds = host_creds.get(ip).unwrap_or(&default_creds);
+            let mut r = ops::with_credentials(creds, || (*f)(creds, ip));
             if panel {
                 r.panel = true;
             }
@@ -749,13 +755,23 @@ impl App {
                     }
                 }
                 ui.separator();
-                let label = if self.creds.is_set() {
+                let selected_profiles = self.selected.iter()
+                    .filter(|ip| self.host_creds.contains_key(&ip.to_string()))
+                    .count();
+                let label = if selected_profiles > 0 {
+                    format!("Credentials: {} host profile(s)", selected_profiles)
+                } else if self.creds.is_set() {
                     format!("Credentials: {}", self.creds.qualified())
                 } else {
                     "Credentials: current Windows login".to_string()
                 };
                 if ui.button(label).clicked() {
-                    self.cred_edit = self.creds.clone();
+                    self.cred_edit = if selected_profiles == 1 {
+                        self.selected.iter().find_map(|ip| self.host_creds.get(&ip.to_string())).cloned().unwrap_or_else(|| self.creds.clone())
+                    } else {
+                        self.creds.clone()
+                    };
+                    self.cred_apply_selected = false;
                     self.show_creds = true;
                 }
             });
@@ -913,11 +929,10 @@ impl App {
                     // Computer Management above, rather than this app reimplementing a file
                     // browser (and the credentials, permissions and locking all stay exactly
                     // what Explorer itself enforces).
-                    let creds = self.creds.clone();
                     let targets = self.winrm_targets();
-                    self.bulk("File Manager", false, move |_c, ip| {
+                    self.bulk("File Manager", false, move |c, ip| {
                         let t = targets.get(ip).cloned().unwrap_or_else(|| ip.to_string());
-                        ops::open_file_manager(&creds, ip, &t)
+                        ops::open_file_manager(c, ip, &t)
                     });
                 }
                 if action_button(ui, "Processes", BLUE) {
@@ -1189,10 +1204,11 @@ impl App {
             let mut apply = false;
             let mut test = false;
             let mut clear = false;
+            let mut remove_selected_profiles = false;
             egui::Window::new("Admin credentials").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
-                ui.label("Account that is an administrator on the target PCs.");
-                ui.label("Workgroup PC: enter its computer name as Domain / PC name, then its local admin username and password.");
-                ui.label("Leave both account fields empty to use your current Windows login (not anonymous access). Credentials stay in memory only.");
+                ui.label("Choose the Windows account for remote actions.");
+                ui.label("For a workgroup PC, use its computer name as Domain / PC name and enter its local admin account.");
+                ui.label("Leave account fields empty for your current Windows login. Credentials stay in memory only.");
                 ui.add_space(4.0);
                 egui::Grid::new("credgrid").num_columns(2).show(ui, |ui| {
                     ui.label("Domain / PC name:");
@@ -1209,6 +1225,12 @@ impl App {
                     ui.end_row();
                 });
                 ui.add_space(6.0);
+                ui.checkbox(&mut self.cred_apply_selected, "Apply this account only to selected hosts");
+                if self.cred_apply_selected {
+                    ui.label(format!("{} host(s) selected. A username can have a different password on each PC.", self.selected.len()));
+                } else {
+                    ui.label("This account is the default for hosts without a host-specific profile.");
+                }
                 ui.horizontal(|ui| {
                     if ui.button("Apply").clicked() {
                         apply = true;
@@ -1219,24 +1241,68 @@ impl App {
                     if ui.button("Clear").clicked() {
                         clear = true;
                     }
+                    if ui.button("Remove selected profiles").clicked() {
+                        remove_selected_profiles = true;
+                    }
                 });
             });
+            if remove_selected_profiles {
+                let selected: Vec<String> = self.selected.iter().map(|ip| ip.to_string()).collect();
+                for ip in &selected {
+                    self.host_creds.remove(ip);
+                }
+                self.log(format!("Removed credential overrides for {} selected host(s); they use the default account.", selected.len()));
+            }
             if clear {
                 self.cred_edit = Creds::default();
-                self.creds = Creds::default();
-                self.log("Credentials cleared - using current Windows login.");
+                if self.cred_apply_selected {
+                    let selected: Vec<String> =
+                        self.selected.iter().map(|ip| ip.to_string()).collect();
+                    for ip in &selected {
+                        self.host_creds.remove(ip);
+                    }
+                    self.log(format!(
+                        "Cleared credential overrides for {} selected host(s).",
+                        selected.len()
+                    ));
+                } else {
+                    self.creds = Creds::default();
+                    self.log("Default credentials cleared - using the current Windows login where no host override is set.");
+                }
             }
             if apply {
-                self.creds = self.cred_edit.clone();
-                self.show_creds = false;
-                self.log(format!(
-                    "Credentials set for {}",
-                    if self.creds.is_set() {
-                        self.creds.qualified()
+                if self.cred_apply_selected {
+                    if self.selected.is_empty() {
+                        self.log("Select host(s) first, or turn off the selected-host option to set the default account.");
                     } else {
-                        "current Windows login".to_string()
+                        let profile = self.cred_edit.clone();
+                        let selected: Vec<String> =
+                            self.selected.iter().map(|ip| ip.to_string()).collect();
+                        for ip in &selected {
+                            if profile.is_set() {
+                                self.host_creds.insert(ip.clone(), profile.clone());
+                            } else {
+                                self.host_creds.remove(ip);
+                            }
+                        }
+                        self.show_creds = false;
+                        self.log(format!(
+                            "Host-specific credentials applied to {} selected host(s).",
+                            selected.len()
+                        ));
                     }
-                ));
+                } else {
+                    self.creds = self.cred_edit.clone();
+                    self.show_creds = false;
+                    self.log(format!(
+                        "Default credentials set for {}",
+                        if self.creds.is_set() {
+                            self.creds.qualified()
+                        } else {
+                            "current Windows login".to_string()
+                        }
+                    ));
+                }
             }
             if test {
                 let ip = self.test_ip.trim().to_string();

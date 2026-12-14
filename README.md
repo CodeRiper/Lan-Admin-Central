@@ -70,6 +70,10 @@ Quick Command supports selected app-launch, close, browser, URL/search, and text
 4. Run an inventory or support action that your account is permitted to perform.
 5. Review per-host results and the local audit log.
 
+### Choose credentials for each host
+
+By default, remote actions use the Windows account currently signed in to this PC. To use another account, select the target host(s), open **Credentials** in the top bar, enter the target computer name (for a workgroup local account), username, and password, then select **Apply this account only to selected hosts** and click **Apply**. Repeat for each host that uses a different password, even if its username is the same. Hosts without an override use the default account. Profiles are held in memory only and are cleared when the app closes. Use **Test** to check SMB authentication; a successful SMB test does not prove the account has permission for every action, such as querying Remote Desktop sessions.
+
 An online scan result means the device responded to discovery. It does not prove SMB, RPC, Task Scheduler, WinRM, or any other remote management path is enabled or permitted.
 
 ## Requirements
