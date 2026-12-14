@@ -87,9 +87,8 @@ Some discovery and SSH functionality can also work with Linux/macOS devices, but
 
 ## Download and run
 
-1. Download the ZIP from [GitHub Releases](https://github.com/CodeRiper/Lan-Admin-Central/releases/latest).
-2. Extract `lan-admin-central.exe` and the accompanying README.
-3. Review your organization's software approval requirements before running it.
+1. Download `LanAdminCentral-v0.5.0.exe` from [GitHub Releases](https://github.com/CodeRiper/Lan-Admin-Central/releases/latest).
+2. Review your organization's software approval requirements before running it.
 
 The current release binary is unsigned, so Windows may display a publisher warning. You can build it yourself from the source below.
 
