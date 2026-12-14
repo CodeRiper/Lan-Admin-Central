@@ -10,7 +10,7 @@
 <link rel="icon" href="./assets/favicon.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500..700&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
-<link rel="stylesheet" href="./assets/site.css"><link rel="stylesheet" href="./assets/fx.css">
+<link rel="stylesheet" href="./assets/site.css?v=20261214-2"><link rel="stylesheet" href="./assets/fx.css?v=20261214-2">
 <script>(function(d){var t;try{t=localStorage.getItem('lac-theme')}catch(e){}d.dataset.theme=t||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');if('IntersectionObserver'in window)d.classList.add('js');var f,v;try{f=localStorage.getItem('lac-fx');v=sessionStorage.getItem('lac-boot');sessionStorage.setItem('lac-boot','1')}catch(e){v=1}d.dataset.fx=f==='off'?'off':'on';if(!v&&f!=='off'&&!matchMedia('(prefers-reduced-motion: reduce)').matches)d.classList.add('boot-on')})(document.documentElement)</script>
 </head>
 <body>
@@ -24,7 +24,7 @@
 <a class="button" href="https://github.com/CodeRiper/Lan-Admin-Central/releases/latest">Download</a>
 </div></header>
 <main>
-<div class="boot" aria-hidden="true"><b></b><span>Starting LAN Admin Central</span><i></i></div><section class="hero"><div class="beams" aria-hidden="true"><i style="--l:12%;--c:#2fd3a2;--t:7s"></i><i style="--l:46%;--c:#3b82f6;--t:9s"></i><i style="--l:76%;--c:#8b5cf6;--t:11s"></i></div><div class="floor" aria-hidden="true"></div><canvas id="net" aria-hidden="true"></canvas><div class="wrap hero-grid">
+<div class="boot" aria-hidden="true"><b></b><span>Starting LAN Admin Central</span><i></i></div><section class="hero"><div class="beams" aria-hidden="true"><i style="--l:12%;--c:#2fd3a2;--t:7s"></i><i style="--l:46%;--c:#3b82f6;--t:9s"></i><i style="--l:76%;--c:#8b5cf6;--t:11s"></i></div><div class="floor" aria-hidden="true"></div><canvas id="net" aria-hidden="true" style="position:absolute;inset:0;width:100%;height:100%;z-index:-1"></canvas><div class="wrap hero-grid">
 <div><h1 class="rise">More clarity across your LAN.</h1>
 <p class="lead rise" style="--i:1">Discover devices, understand their management readiness, and run authorized support actions from one focused desktop workspace.</p>
 <div class="actions rise" style="--i:2"><a class="button" href="https://github.com/CodeRiper/Lan-Admin-Central/releases/latest">Get the Windows app</a><a class="button ghost" href="./features.html">Explore features</a></div>
@@ -79,7 +79,7 @@ cargo build --release</pre></div></div></section>
 <div class="copy">© 2026 Akash J. · Windows-first LAN inventory and administration utility. Authorized networks only.<br><button type="button" class="fx-btn">Turn effects off</button></div></div></footer>
 <button class="top" type="button" aria-label="Back to top">↑</button>
 <dialog class="palette" aria-label="Search pages and actions"><input type="text" placeholder="Jump to a page or action" aria-label="Command"><ul></ul></dialog>
-<script src="./assets/site.js" defer></script>
-<script src="./assets/fx.js" defer></script>
+<script src="./assets/site.js?v=20261214-2" defer></script>
+<script src="./assets/fx.js?v=20261214-2" defer></script>
 </body>
 </html>
