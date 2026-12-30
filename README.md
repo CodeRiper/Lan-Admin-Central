@@ -6,6 +6,8 @@
 
 [Visit the product website](https://coderiper.github.io/Lan-Admin-Central/) · [Download the latest Windows build](https://github.com/CodeRiper/Lan-Admin-Central/releases/latest) · [Browse all features](https://coderiper.github.io/Lan-Admin-Central/features.html)
 
+Current release notes: [v0.5.9](CHANGELOG.md). The site includes a [bulk-controls workflow illustration](docs/assets/bulk-controls-overview.svg); it is labeled as an illustration rather than a product screenshot.
+
 ![Real LAN Admin Central inventory screen with fictionalized device identifiers](docs/assets/app-device-inventory.png)
 
 These are real captures of LAN Admin Central. Network addresses, hostnames, usernames, MAC addresses, local profile paths, and target labels were replaced with fictional demo values before publication. See the [full screenshot gallery](https://coderiper.github.io/Lan-Admin-Central/screenshots.html).
@@ -34,6 +36,8 @@ LAN Admin Central brings network discovery, device inventory, and selected remot
 
 - Collect system details and logged-in user/session information where permitted.
 - Inventory installed programs and review running processes.
+- Live Monitor refreshes selected endpoint process snapshots every five seconds while the page is open when the remote query works. Failed queries back off to 30 seconds to avoid flooding the execution log; refresh can retry immediately. Working-set memory bars and end-task controls are available when process data is available.
+- Crash Reports checks selected endpoints every 30 seconds while open and keeps event history in a local SQLite database under `%LOCALAPPDATA%\LanAdminCentral`.
 - Inspect services and event logs, or open Windows management consoles.
 - Run a Remote PowerShell command after confirmation when the account and target policy allow it.
 - Diagnose connectivity and management access.
@@ -42,14 +46,24 @@ LAN Admin Central brings network discovery, device inventory, and selected remot
 
 - Send an attributed message; restart, shut down, or cancel a pending operation.
 - Lock or disconnect a session, inspect active users, and manage processes.
-- Open or close supported applications on a signed-in user's desktop.
+- Apply Quick Command app open/close, browser URL/search, and text workflows to multiple selected endpoints; review per-host results.
 - Open a URL or search in a supported browser; request fullscreen/kiosk mode or YouTube autoplay.
-- Open supplied text in a supported editor and deploy selected software.
+- Install MSI or vendor EXE packages on selected endpoints, with package options and per-host results.
+- Scan selected PCs for installed software, then request MSI uninstall for a chosen application across selected endpoints.
 - Browse authorized Windows administrative shares in File Explorer and send Wake-on-LAN packets.
+
+### v0.5.9: bulk apps and software
+
+- Quick Command actions now use the selected endpoint set and show the target count before a bulk run.
+- Installed application rows include **Open all** and **Close all** actions for the selected endpoints.
+- Software Management scans the selected PCs, supports MSI and vendor EXE deployment, and can uninstall a chosen MSI application across the selected hosts.
+- Bulk actions retain per-host status and the existing confirmation dialogs.
+
+Installed software inventory is collected from one selected host at a time in Quick Command. Software Management scans the selected endpoint set for uninstall inventory. Remote success still depends on target permissions, management services, and an interactive user for visible app windows.
 
 The application does **not** provide remote desktop, screen viewing, or unattended remote control of a user's desktop.
 
-Quick Command supports selected app-launch, close, browser, URL/search, and text workflows. Visible windows require an interactive signed-in user on the target. Browser settings, website behavior, and policy can block autoplay; the application can request autoplay but cannot guarantee video playback.
+Quick Command supports bulk app-launch, close, browser, URL/search, and text workflows for selected endpoints. Visible windows require an interactive signed-in user on each target. Browser settings, website behavior, and policy can block autoplay; the application can request autoplay but cannot guarantee video playback.
 
 <details>
 <summary>More sanitized application screenshots</summary>
@@ -74,6 +88,8 @@ Quick Command supports selected app-launch, close, browser, URL/search, and text
 
 By default, remote actions use the Windows account currently signed in to this PC. To use another account, select the target host(s), open **Credentials** in the top bar, enter the target computer name (for a workgroup local account), username, and password, then select **Apply this account only to selected hosts** and click **Apply**. Repeat for each host that uses a different password, even if its username is the same. Hosts without an override use the default account. Profiles are held in memory only and are cleared when the app closes. Use **Test** to check SMB authentication; a successful SMB test does not prove the account has permission for every action, such as querying Remote Desktop sessions.
 
+If the credential test reports Windows error 1311, Windows could not find a domain controller for that domain account. Cached domain sign-in can permit local desktop access while network logons still need the domain controller. Connect the administrator PC and target to the organization's domain network/VPN and DNS, or use the target PC's own local account for a workgroup system. `gpupdate` refreshes policy; it does not make a domain controller reachable or copy an account password to an offline PC.
+
 An online scan result means the device responded to discovery. It does not prove SMB, RPC, Task Scheduler, WinRM, or any other remote management path is enabled or permitted.
 
 ## Requirements
@@ -87,7 +103,7 @@ Some discovery and SSH functionality can also work with Linux/macOS devices, but
 
 ## Download and run
 
-1. Download `LanAdminCentral-v0.5.0.exe` from [GitHub Releases](https://github.com/CodeRiper/Lan-Admin-Central/releases/latest).
+1. Download the current Windows EXE from [GitHub Releases](https://github.com/CodeRiper/Lan-Admin-Central/releases/latest).
 2. Review your organization's software approval requirements before running it.
 
 The current release binary is unsigned, so Windows may display a publisher warning. You can build it yourself from the source below.

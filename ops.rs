@@ -103,6 +103,41 @@ pub fn new_cmd(program: &str) -> Command {
 }
 
 #[cfg(windows)]
+fn resolve_network_command(program: &std::ffi::OsStr) -> Option<std::path::PathBuf> {
+    use std::path::{Path, PathBuf};
+
+    let requested = Path::new(program);
+    if requested.components().count() > 1 {
+        let path = if requested.is_absolute() {
+            requested.to_path_buf()
+        } else {
+            std::env::current_dir().ok()?.join(requested)
+        };
+        return path.canonicalize().ok().or(Some(path));
+    }
+
+    let mut search_dirs = Vec::new();
+    if let Some(root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR")) {
+        let root = PathBuf::from(root);
+        search_dirs.extend([
+            root.join("System32"),
+            root.join("System32\\WindowsPowerShell\\v1.0"),
+            root.join("System32\\OpenSSH"),
+            root.join("System32\\wbem"),
+            root,
+        ]);
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        search_dirs.extend(std::env::split_paths(&path).filter(|dir| dir.is_absolute()));
+    }
+
+    search_dirs
+        .into_iter()
+        .map(|dir| dir.join(requested))
+        .find(|candidate| candidate.is_file())
+}
+
+#[cfg(windows)]
 fn run_cmd_with_network_creds(cmd: Command, timeout: Duration, creds: &Creds) -> CmdOut {
     use std::collections::BTreeMap;
     use std::ffi::c_void;
@@ -234,14 +269,7 @@ fn run_cmd_with_network_creds(cmd: Command, timeout: Duration, creds: &Creds) ->
         out
     }
 
-    let (user, domain) = if creds.domain.trim().is_empty() {
-        match creds.user.split_once('\\') {
-            Some((d, u)) => (u.trim(), d.trim()),
-            None => (creds.user.trim(), "."),
-        }
-    } else {
-        (creds.user.trim(), creds.domain.trim())
-    };
+    let (domain, user) = creds.auth_parts();
     if user.is_empty() {
         return CmdOut {
             ok: false,
@@ -253,8 +281,29 @@ fn run_cmd_with_network_creds(cmd: Command, timeout: Duration, creds: &Creds) ->
     let user_w: Vec<u16> = user.encode_utf16().chain(Some(0)).collect();
     let domain_w: Vec<u16> = domain.encode_utf16().chain(Some(0)).collect();
     let pass_w: Vec<u16> = creds.pass.encode_utf16().chain(Some(0)).collect();
-    let program = wide(cmd.get_program());
-    let mut args = vec![quote_arg(cmd.get_program())];
+    // lpApplicationName does not search PATH. Resolve bare command names to an
+    // absolute executable path first; otherwise commands outside the current directory
+    // (notably powershell.exe) fail with Windows error 2 only in credentialed actions.
+    let mut program_name = cmd.get_program().to_os_string();
+    if std::path::Path::new(&program_name).extension().is_none() {
+        program_name.push(".exe");
+    }
+    let program_path = match resolve_network_command(&program_name) {
+        Some(path) => path,
+        None => {
+            return CmdOut {
+                ok: false,
+                text: format!(
+                    "could not locate local Windows command executable '{}'",
+                    program_name.to_string_lossy()
+                ),
+                timed_out: false,
+                code: None,
+            }
+        }
+    };
+    let program = wide(program_path.as_os_str());
+    let mut args = vec![quote_arg(program_path.as_os_str())];
     args.extend(cmd.get_args().map(quote_arg));
     let command_line: Vec<u16> = args.join(" ").encode_utf16().chain(Some(0)).collect();
 
@@ -327,7 +376,11 @@ fn run_cmd_with_network_creds(cmd: Command, timeout: Duration, creds: &Creds) ->
         let mut proc: ProcessInfo = std::mem::zeroed();
         let created = CreateProcessWithLogonW(
             user_w.as_ptr(),
-            domain_w.as_ptr(),
+            if domain.is_empty() {
+                std::ptr::null()
+            } else {
+                domain_w.as_ptr()
+            },
             pass_w.as_ptr(),
             LOGON_NETCREDENTIALS_ONLY,
             program.as_ptr(),
@@ -706,7 +759,19 @@ fn ps_error_summary(s: &str) -> String {
 pub fn explain(raw: &str) -> Option<String> {
     let l = raw.to_lowercase();
     let h = |s: &str| -> Option<String> { Some(s.to_string()) };
-    if l.contains("error 5 getting session names") || l.contains("error 5 enumerating sessionnames")
+    if l.contains("could not locate local windows command executable")
+        || l.contains("alternate network credentials (windows error 2)")
+        || l.contains("alternate network credentials (windows error 3)")
+    {
+        h("LAN Admin Central could not locate the local Windows command executable. This is a problem on the administrator PC, not a rejected target password.")
+    } else if l.contains("alternate network credentials (windows error 87)") {
+        h("Windows rejected the local credential-process arguments. Put only the account name in Username, and use Domain / PC name for the domain or target computer name.")
+    } else if l.contains("alternate network credentials (windows error 1326)") {
+        h("Windows could not create the network-credential process. Recheck the account format and password; the raw Windows error is shown below.")
+    } else if l.contains("alternate network credentials (windows error 5)") {
+        h("Windows denied starting the local credentialed command. This is a local process-launch error, not proof that the target rejected the password.")
+    } else if l.contains("error 5 getting session names")
+        || l.contains("error 5 enumerating sessionnames")
     {
         h("Windows denied remote session enumeration. The current account needs Query Information permission for Remote Desktop Services sessions; running this app elevated locally does not grant rights on the target.")
     } else if l.contains("access is denied")
@@ -722,6 +787,13 @@ pub fn explain(raw: &str) -> Option<String> {
         || l.contains("network path was not found")
     {
         h("Windows error 53 means the remote management path/name could not be reached. Check that the hostname resolves to this IP, the required SMB/RPC port is reachable, and the target firewall/profile allows that specific action. Local Run as administrator does not open those target-side paths.")
+    } else if l.contains("system error 1311")
+        || l.contains("alternate network credentials (windows error 1311)")
+        || l.contains("0x0000051f")
+        || l.contains("no logon servers available")
+        || l.contains("domain isn't available")
+    {
+        h("Windows could not find a domain controller for this domain account. This is not evidence of a bad password. A cached domain sign-in can open the local desktop while network access still fails without a domain controller. Connect this PC and the target to the organization's domain network/VPN and working DNS. For a workgroup target, use its computer name as Domain / PC name and enter an account local to that PC.")
     } else if l.contains("error 0x000006ba")
         || l.contains("0x000006ba")
         || l.contains("system error 1722")
@@ -741,8 +813,10 @@ pub fn explain(raw: &str) -> Option<String> {
     } else if l.contains("system error 1326")
         || l.contains("logon failure")
         || l.contains("system error 86")
+        || l.contains("user name or password is incorrect")
+        || l.contains("username or password is incorrect")
     {
-        h("Wrong username or password for that PC (or account disabled / password expired).")
+        h("Windows rejected the selected remote account for this operation. Confirm this host's credential profile uses the right domain or target PC name and account, and that the password is current. A successful SMB credential test does not prove RPC/WMI permissions or that this operation accepts the same authentication path.")
     } else if l.contains("system error 1231") {
         h("Network location unreachable: routing or firewall issue.")
     } else if l.contains("trustedhosts") {
@@ -754,8 +828,12 @@ pub fn explain(raw: &str) -> Option<String> {
         h("WinRM could not resolve the discovered computer name. Check the hostname/DNS record. For a workgroup PC, add the target IP to this PC's TrustedHosts and enter that PC's local administrator as COMPUTERNAME\\user with its password; WinRM over IP requires explicit credentials.")
     } else if l.contains("no user exists") {
         h("No user is currently logged on at that PC.")
-    } else if l.contains("could not start command") || l.contains("is not recognized") {
+    } else if l.contains("is not recognized as an internal or external command")
+        || l.contains("could not find the file specified")
+    {
         h("A required Windows tool (msg/query/logoff/tsdiscon) is missing on THIS PC (Windows Home editions lack some).")
+    } else if l.contains("could not start command") {
+        h("A local Windows command could not be started. Check the raw error below to distinguish a missing tool from a process-launch problem.")
     } else {
         None
     }
@@ -873,7 +951,7 @@ pub fn detect_local_subnet() -> String {
             }
         }
     }
-    "192.168.1.0/24".to_string()
+    "192.0.2.0/24".to_string()
 }
 
 fn parse_token(t: &str) -> Result<Vec<Ipv4Addr>, String> {
@@ -920,7 +998,7 @@ fn parse_token(t: &str) -> Result<Vec<Ipv4Addr>, String> {
     }
 }
 
-/// Accepts: 192.168.1.0/24, 10.0.0.5-20, 10.0.0.5-10.0.0.40, single IPs; separated by
+/// Accepts: 192.0.2.0/24, 10.0.0.5-20, 10.0.0.5-10.0.0.40, single IPs; separated by
 /// commas, spaces or new lines.
 pub fn expand_targets(input: &str) -> Result<Vec<Ipv4Addr>, String> {
     let mut out = Vec::new();
@@ -1606,7 +1684,7 @@ pub fn scan_one(ip: Ipv4Addr, probe_all: bool, quick: bool) -> Device {
 // RPC/SMB session helper (same channel shutdown /m, msg, query, schtasks use)
 // ------------------------------------------------------------------
 
-type SessErr = (String, Option<String>);
+type SessErr = (String, Option<String>, String);
 
 fn open_session(ip: &str, c: &Creds, test: bool) -> Result<(), SessErr> {
     let target = format!("\\\\{}\\IPC$", ip);
@@ -1621,6 +1699,7 @@ fn open_session(ip: &str, c: &Creds, test: bool) -> Result<(), SessErr> {
             Err((
                 "Authentication failed".to_string(),
                 explain(&o.text).or(Some(first_line(&o.text))),
+                o.text,
             ))
         };
     }
@@ -1636,11 +1715,13 @@ fn open_session(ip: &str, c: &Creds, test: bool) -> Result<(), SessErr> {
                 "Port 445 is probably blocked or the PC is off. Not necessarily a wrong password."
                     .to_string(),
             ),
+            o.text,
         ))
     } else {
         Err((
             "Authentication failed".to_string(),
             explain(&o.text).or(Some(first_line(&o.text))),
+            o.text,
         ))
     }
 }
@@ -1650,7 +1731,7 @@ where
     F: FnOnce() -> ActionResult,
 {
     match open_session(ip, c, false) {
-        Err((m, h)) => ActionResult::new(ip, action, false, m).hint(h),
+        Err((m, h, raw)) => ActionResult::new(ip, action, false, m).hint(h).raw(raw),
         Ok(()) => {
             let r = f();
             r
@@ -1671,7 +1752,9 @@ pub fn test_credentials(c: &Creds, ip: &str) -> ActionResult {
                 "SMB authentication succeeded",
             ).hint(Some("This validates SMB authentication. The target may still require separate RPC or session-query permission for actions such as Logged-in Users.".to_string()))
         }
-        Err((m, h)) => ActionResult::new(ip, "test credentials", false, m).hint(h),
+        Err((m, h, raw)) => ActionResult::new(ip, "test credentials", false, m)
+            .hint(h)
+            .raw(raw),
     }
 }
 
@@ -3155,7 +3238,10 @@ pub fn system_details(c: &Creds, ip: &str, alt: &str) -> ActionResult {
                     let mut cmd = new_cmd("systeminfo");
                     cmd.arg("/s").arg(target);
                     cmd.arg("/fo").arg("list");
-                    run_cmd(cmd, Duration::from_secs(20))
+                    // The systeminfo fallback must use the selected host profile too.
+                    // Without this scope it inherits only the operator's default network
+                    // identity, even though the WMI attempts above used `c`.
+                    with_credentials(c, || run_cmd(cmd, Duration::from_secs(20)))
                 };
                 let mut used = if !alt.is_empty() {
                     alt.to_string()
@@ -3212,15 +3298,30 @@ pub fn system_details(c: &Creds, ip: &str, alt: &str) -> ActionResult {
                     } else {
                         None
                     };
-                    let hint = explain(&ps_wmi_error.text)
-                        .or_else(|| winrm_error.as_ref().and_then(|w| explain(&w.text)))
-                        .or_else(|| wmic_err
-                        .as_ref()
-                        .and_then(|w| explain(&w.text)))
-                        .or_else(|| explain(&o.text))
-                        .or_else(|| {
-                            Some("systeminfo needs RPC/DCOM (port 135 + dynamic ports): allow 'Windows Management Instrumentation (DCOM-In)' on the target's firewall and an admin account on that PC.".to_string())
-                        });
+                    // Prefer the actual final transport result. A local PowerShell/WMI
+                    // launch problem should not mask a more useful systeminfo auth/RPC
+                    // failure from the command that was ultimately attempted.
+                    let auth_rejected = [&o.text, &ps_wmi_error.text].iter().any(|text| {
+                        let text = text.to_lowercase();
+                        text.contains("system error 1326")
+                            || text.contains("logon failure")
+                            || text.contains("user name or password is incorrect")
+                            || text.contains("username or password is incorrect")
+                    });
+                    let hint = if c.is_set() && auth_rejected {
+                        // `with_session` already established IPC$ using this profile
+                        // before entering this block. Report an RPC/WMI transport issue,
+                        // not a blanket bad-password claim, when the SMB check passed.
+                        Some("SMB IPC$ authentication with this host profile succeeded, but WMI/DCOM rejected the System Details request. This is transport-specific and does not prove the password is wrong. Check the target's Windows Management Instrumentation (WMI-In) firewall rule, DCOM/WMI Remote Enable permissions, and local-account remote-administration policy. TCP 5985/WinRM can be enabled as an alternative management channel by the target administrator.".to_string())
+                    } else {
+                        explain(&o.text)
+                            .or_else(|| winrm_error.as_ref().and_then(|w| explain(&w.text)))
+                            .or_else(|| wmic_err.as_ref().and_then(|w| explain(&w.text)))
+                            .or_else(|| explain(&ps_wmi_error.text))
+                            .or_else(|| {
+                                Some("systeminfo needs RPC/DCOM (port 135 + dynamic ports): allow 'Windows Management Instrumentation (DCOM-In)' on the target's firewall and an admin account on that PC.".to_string())
+                            })
+                    };
                     return ActionResult::new(
                         ip,
                         "system details",
@@ -3521,6 +3622,48 @@ pub fn control_service(
 /// channel name) via wevtutil - the same remote event-log reading Event Viewer's "Connect to
 /// Another Computer" does, without opening a PowerShell process on the target at all.
 pub fn event_log(c: &Creds, ip: &str, target: &str, log: &str, count: u32) -> ActionResult {
+    event_log_query(c, ip, target, log, count, None, None)
+}
+
+pub fn incident_event_log_since(
+    c: &Creds,
+    ip: &str,
+    target: &str,
+    log: &str,
+    count: u32,
+    after_record_id: Option<u64>,
+) -> ActionResult {
+    let ids: &[u32] = if log.eq_ignore_ascii_case("Application") {
+        &[1000, 1001, 1002]
+    } else if log.eq_ignore_ascii_case("System") {
+        &[41, 1001, 6008]
+    } else {
+        return event_log(c, ip, target, log, count);
+    };
+    event_log_query(c, ip, target, log, count, Some(ids), after_record_id)
+}
+
+fn event_id_query(ids: &[u32], after_record_id: Option<u64>) -> String {
+    let ids = ids
+        .iter()
+        .map(|id| format!("EventID={id}"))
+        .collect::<Vec<_>>()
+        .join(" or ");
+    let newer = after_record_id
+        .map(|record_id| format!(" and EventRecordID > {record_id}"))
+        .unwrap_or_default();
+    format!("/q:*[System[({ids}){newer}]]")
+}
+
+fn event_log_query(
+    c: &Creds,
+    ip: &str,
+    target: &str,
+    log: &str,
+    count: u32,
+    event_ids: Option<&[u32]>,
+    after_record_id: Option<u64>,
+) -> ActionResult {
     if !IS_WINDOWS {
         return unsupported(ip, "event log");
     }
@@ -3528,20 +3671,15 @@ pub fn event_log(c: &Creds, ip: &str, target: &str, log: &str, count: u32) -> Ac
     with_session(c, ip, &action, || {
         let remote = format!("/r:{}", target);
         let cnt = format!("/c:{}", count.max(1));
-        let o = run(
-            "wevtutil",
-            &[
-                "qe",
-                log,
-                remote.as_str(),
-                cnt.as_str(),
-                "/rd:true",
-                "/f:text",
-            ],
-            60,
-        );
+        let query = event_ids.map(|ids| event_id_query(ids, after_record_id));
+        let mut args = vec!["qe", log, remote.as_str()];
+        if let Some(query) = &query {
+            args.push(query);
+        }
+        args.extend([cnt.as_str(), "/rd:true", "/f:xml"]);
+        let o = run("wevtutil", &args, 60);
         if o.ok {
-            let found = o.text.matches("Event[").count();
+            let found = o.text.matches("</EventID>").count();
             ActionResult::new(ip, &action, true, format!("{} event(s)", found))
                 .raw(o.text)
                 .panel()
@@ -3579,12 +3717,10 @@ pub fn event_log(c: &Creds, ip: &str, target: &str, log: &str, count: u32) -> Ac
 /// output, so there's nothing for this app to misread or need updating when Microsoft
 /// changes a log format.
 ///
-/// Both consoles authenticate as your current Windows login (the same mechanism
-/// `shutdown`/`msg`/`query user` already use here) - neither accepts a password on its own
-/// command line, so the Credentials box at the top of this app does not apply to this
-/// specific action. If you need a different account for it, run it yourself with
-/// `runas /netonly /user:DOMAIN\name "mmc.exe ..."`, which will prompt for that password
-/// separately.
+/// The preflight command runs in the selected host profile's network logon when one is
+/// configured. The GUI console is launched in that same network logon below; when no
+/// profile is configured, both use the current Windows login. Local elevation on this PC
+/// and authorization on the target remain separate checks.
 fn start_elevated_console(program: &str, args: &[String]) -> CmdOut {
     let quote_ps = |value: &str| format!("'{}'", value.replace('\'', "''"));
     let arguments = args
@@ -3602,6 +3738,173 @@ fn start_elevated_console(program: &str, args: &[String]) -> CmdOut {
         &["-NoProfile", "-NonInteractive", "-Command", script.as_str()],
         90,
     )
+}
+
+/// Launch a GUI console directly in the action's isolated network-credential logon
+/// session. Do not wait for the GUI process to exit: MMC stays open by design, so using
+/// the synchronous command runner made a successful launch look like a timeout.
+#[cfg(windows)]
+fn start_console_with_network_credentials(program: &str, args: &[String]) -> CmdOut {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    type Handle = *mut c_void;
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        reserved: *mut u16,
+        desktop: *mut u16,
+        title: *mut u16,
+        x: u32,
+        y: u32,
+        x_size: u32,
+        y_size: u32,
+        x_count: u32,
+        y_count: u32,
+        fill: u32,
+        flags: u32,
+        show: u16,
+        reserved2_size: u16,
+        reserved2: *mut u8,
+        stdin: Handle,
+        stdout: Handle,
+        stderr: Handle,
+    }
+    #[repr(C)]
+    struct ProcessInfo {
+        process: Handle,
+        thread: Handle,
+        pid: u32,
+        tid: u32,
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn CreateProcessWithLogonW(
+            user: *const u16,
+            domain: *const u16,
+            password: *const u16,
+            logon_flags: u32,
+            application: *const u16,
+            command_line: *mut u16,
+            creation_flags: u32,
+            environment: *mut c_void,
+            current_dir: *const u16,
+            startup: *const StartupInfoW,
+            process: *mut ProcessInfo,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CloseHandle(handle: Handle) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    let fail = |text: String| CmdOut {
+        ok: false,
+        text,
+        timed_out: false,
+        code: None,
+    };
+    let creds = match COMMAND_CREDS.with(|slot| slot.borrow().clone()) {
+        Some(c) if c.is_set() => c,
+        _ => return fail("no selected network credential profile in this action".into()),
+    };
+    let executable = match resolve_network_command(std::ffi::OsStr::new(program)) {
+        Some(path) => path,
+        None => {
+            return fail(format!(
+                "could not locate local console executable '{}'",
+                program
+            ))
+        }
+    };
+    let quote = |value: &std::ffi::OsStr| {
+        let value = value.to_string_lossy();
+        if !value.is_empty() && !value.chars().any(|c| c.is_whitespace() || c == '"') {
+            return value.into_owned();
+        }
+        let mut out = String::from("\"");
+        let mut slashes = 0usize;
+        for ch in value.chars() {
+            if ch == '\\' {
+                slashes += 1;
+            } else if ch == '"' {
+                out.push_str(&"\\".repeat(slashes * 2 + 1));
+                out.push('"');
+                slashes = 0;
+            } else {
+                out.push_str(&"\\".repeat(slashes));
+                slashes = 0;
+                out.push(ch);
+            }
+        }
+        out.push_str(&"\\".repeat(slashes * 2));
+        out.push('"');
+        out
+    };
+    let (domain, user) = creds.auth_parts();
+    if user.is_empty() {
+        return fail("alternate credential username is empty".into());
+    }
+    let user_w: Vec<u16> = user.encode_utf16().chain(Some(0)).collect();
+    let domain_w: Vec<u16> = domain.encode_utf16().chain(Some(0)).collect();
+    let pass_w: Vec<u16> = creds.pass.encode_utf16().chain(Some(0)).collect();
+    let mut command = vec![quote(executable.as_os_str())];
+    command.extend(args.iter().map(|arg| quote(std::ffi::OsStr::new(arg))));
+    let mut command_line: Vec<u16> = command.join(" ").encode_utf16().chain(Some(0)).collect();
+    let application: Vec<u16> = executable
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut startup: StartupInfoW = unsafe { std::mem::zeroed() };
+    startup.cb = std::mem::size_of::<StartupInfoW>() as u32;
+    let mut process: ProcessInfo = unsafe { std::mem::zeroed() };
+    let created = unsafe {
+        CreateProcessWithLogonW(
+            user_w.as_ptr(),
+            if domain.is_empty() {
+                std::ptr::null()
+            } else {
+                domain_w.as_ptr()
+            },
+            pass_w.as_ptr(),
+            0x00000002, // LOGON_NETCREDENTIALS_ONLY
+            application.as_ptr(),
+            command_line.as_mut_ptr(),
+            0, // GUI process on the caller's interactive desktop
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            &startup,
+            &mut process,
+        )
+    };
+    if created == 0 {
+        return fail(format!(
+            "could not start GUI console in selected network logon (Windows error {})",
+            unsafe { GetLastError() }
+        ));
+    }
+    unsafe {
+        let _ = CloseHandle(process.thread);
+        let _ = CloseHandle(process.process);
+    }
+    CmdOut {
+        ok: true,
+        text: format!("GUI console process started (PID {})", process.pid),
+        timed_out: false,
+        code: Some(0),
+    }
+}
+
+#[cfg(not(windows))]
+fn start_console_with_network_credentials(_program: &str, _args: &[String]) -> CmdOut {
+    CmdOut {
+        ok: false,
+        text: "credentialed GUI consoles are supported only on Windows".into(),
+        timed_out: false,
+        code: None,
+    }
 }
 
 fn open_remote_mmc(
@@ -3633,15 +3936,34 @@ fn open_remote_mmc(
         let machine = format!("\\\\{}", target);
         run("sc.exe", &[machine.as_str(), "query"], 8)
     };
-    let mut cmd = new_cmd(program);
-    for a in &args {
-        cmd.arg(a);
-    }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    match cmd.spawn() {
-        Ok(_) => {
+    let launch = if creds_set {
+        let started = start_console_with_network_credentials(program, &args);
+        if !started.ok {
+            return ActionResult::new(
+                ip,
+                label,
+                false,
+                format!("Could not launch {} with the selected network credential profile", label),
+            )
+            .hint(Some(format!(
+                "The remote preflight used the selected profile, but Windows could not start the console in that network logon session: {}",
+                first_line(&started.text)
+            )))
+            .raw(started.text);
+        }
+        Ok(())
+    } else {
+        let mut cmd = new_cmd(program);
+        for a in &args {
+            cmd.arg(a);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.spawn().map(|_| ())
+    };
+    match launch {
+        Ok(()) => {
             let connected = probe.ok;
             let message = if connected {
                 format!("Launched {} for {}; remote preflight succeeded, verify the target shown in the console", label, target)
@@ -3669,13 +3991,13 @@ fn open_remote_mmc(
             if creds_set {
                 let current = r.hint.take().unwrap_or_default();
                 r = r.hint(Some(format!(
-                    "{} uses your current Windows login; the Credentials box does not apply. {}",
-                    label, current
+                    "The remote preflight and console use the selected credential profile for network access. Windows may still restrict local-account remote administration; the console is running on this PC. {}",
+                    current
                 )));
             }
             r
         }
-        Err(e) if e.raw_os_error() == Some(740) => {
+        Err(e) if e.raw_os_error() == Some(740) && !creds_set => {
             let elevated = start_elevated_console(program, &args);
             if elevated.ok {
                 let connected = probe.ok;
@@ -3692,7 +4014,7 @@ fn open_remote_mmc(
                 } else {
                     explain(&probe.text).unwrap_or_else(|| format!("Remote preflight failed: {}. Local elevation does not grant target access.", first_line(&probe.text)))
                 };
-                let mut result = ActionResult::new(ip, label, connected, message)
+                let result = ActionResult::new(ip, label, connected, message)
                     .hint(Some(hint))
                     .raw(if connected {
                         probe.text.clone()
@@ -3702,10 +4024,6 @@ fn open_remote_mmc(
                             &probe.text,
                         )
                     });
-                if creds_set {
-                    let current = result.hint.take().unwrap_or_default();
-                    result = result.hint(Some(format!("{} uses your current Windows login; the Credentials box does not apply. {}", label, current)));
-                }
                 result
             } else {
                 ActionResult::new(ip, label, false, format!("Could not start {} elevated", label))
@@ -3713,27 +4031,75 @@ fn open_remote_mmc(
                     .raw(elevated.text)
             }
         }
+        Err(e) if e.raw_os_error() == Some(740) => ActionResult::new(
+            ip,
+            label,
+            false,
+            format!("Could not start {} with the selected credential profile", label),
+        )
+        .hint(Some("Run LAN Admin Central elevated, then retry. The app will preserve the selected network profile for the console; local elevation and target permissions are separate.".to_string()))
+        .raw(e.to_string()),
         Err(e) => ActionResult::new(ip, label, false, format!("Could not start {}", label))
             .hint(Some(e.to_string())),
     }
 }
 
-/// Opens the real Windows Event Viewer, connected to `target` - the officially documented
-/// `eventvwr -computer:<name>` switch (confirmed current on Windows 7 through 11), not a
-/// hidden one. Replaces having to open Event Viewer yourself and use "Connect to Another
-/// Computer" by hand.
+/// Opens Windows Event Viewer with the target as its computer argument. This is the
+/// same `eventvwr.exe <computer>` form used by Microsoft's Show-EventLog cmdlet.
 pub fn open_event_viewer(ip: &str, target: &str, creds_set: bool) -> ActionResult {
     if !IS_WINDOWS {
         return unsupported(ip, "event viewer");
     }
-    open_remote_mmc(
+    let result = open_remote_mmc(
         ip,
         target,
         "eventvwr.exe",
-        vec![format!("-computer:{}", target)],
+        event_viewer_args(target),
         "Event Viewer",
         creds_set,
-    )
+    );
+    if creds_set && result.message.starts_with("Could not launch Event Viewer") {
+        // Some endpoint security policies reject starting MMC in a net-only logon.
+        // Still open the trusted local console, but never imply it is connected to the
+        // remote machine: the operator must use Connect to Another Computer manually.
+        let fallback = new_cmd("eventvwr.exe").spawn();
+        let detail = result.raw.trim().to_string();
+        return match fallback {
+            Ok(_) => ActionResult::new(
+                ip,
+                "Event Viewer",
+                false,
+                "Local Event Viewer opened; remote connection was not established",
+            )
+            .hint(Some(format!(
+                "Windows refused to start Event Viewer with the selected network credential profile. In Event Viewer choose Action → Connect to Another Computer and enter {}. The selected profile is not silently replaced. {}",
+                target,
+                result.hint.unwrap_or_default()
+            )))
+            .raw(format!("Selected-profile launch failure: {}", detail)),
+            Err(error) => ActionResult::new(
+                ip,
+                "Event Viewer",
+                false,
+                "Could not open Event Viewer",
+            )
+            .hint(Some(format!(
+                "The selected-profile launch and local fallback both failed. Check whether Windows security policy blocks the MMC console. Local launch error: {}",
+                error
+            )))
+            .raw(format!("Selected-profile launch failure: {}", detail)),
+        };
+    }
+    result
+}
+
+fn event_viewer_args(target: &str) -> Vec<String> {
+    // Show-EventLog -ComputerName uses this same eventvwr.exe positional form.
+    vec![target.to_string()]
+}
+
+fn services_console_args(target: &str) -> Vec<String> {
+    vec!["services.msc".to_string(), format!("/computer={target}")]
 }
 
 /// Opens the real Windows Computer Management console, connected to `target` (documented
@@ -3759,14 +4125,20 @@ pub fn open_services_console(ip: &str, target: &str, creds_set: bool) -> ActionR
     if !IS_WINDOWS {
         return unsupported(ip, "services console");
     }
-    open_remote_mmc(
-        ip,
-        target,
-        "mmc.exe",
-        vec!["services.msc".to_string(), format!("/computer:{}", target)],
-        "Services",
-        creds_set,
-    )
+    let args = services_console_args(target);
+    let result = open_remote_mmc(ip, target, "mmc.exe", args.clone(), "Services", creds_set);
+    if creds_set && result.message.starts_with("Could not launch Services") {
+        // Saved network credentials can fail to create an alternate GUI logon even
+        // when MMC itself is available. Still open the Services console so the admin
+        // can use Connect to Another Computer interactively with their authorized login.
+        let fallback = open_remote_mmc(ip, target, "mmc.exe", args, "Services", false)
+            .hint(Some(format!(
+            "The selected profile could not start MMC. Services was opened using the current Windows login; use Action > Connect to Another Computer if needed. The current login still needs rights on the target. {}",
+            result.hint.unwrap_or_default()
+        )));
+        return fallback;
+    }
+    result
 }
 
 // ------------------------------------------------------------------
@@ -3829,14 +4201,15 @@ pub fn diagnose(c: &Creds, ip: &str, target: &str) -> ActionResult {
                 smb_ok = true;
                 lines.push(format!("{} SMB authentication", mark(true)));
             }
-            Err((m, h)) => {
+            Err((m, h, raw)) => {
                 let h = h.unwrap_or_default();
                 denied = h.to_lowercase().contains("access denied");
                 lines.push(format!(
-                    "{} RPC/SMB authentication: {} - {}",
+                    "{} SMB authentication: {} - {}; raw: {}",
                     mark(false),
                     m,
-                    h
+                    h,
+                    first_line(&raw)
                 ));
             }
         }
@@ -4121,6 +4494,48 @@ fn create_task_xml_timeout(
     }
 }
 
+fn base64_bytes(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let a = chunk[0] as u32;
+        let b = chunk.get(1).copied().unwrap_or(0) as u32;
+        let c = chunk.get(2).copied().unwrap_or(0) as u32;
+        let bits = (a << 16) | (b << 8) | c;
+        out.push(TABLE[((bits >> 18) & 63) as usize] as char);
+        out.push(TABLE[((bits >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((bits >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(bits & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn interactive_process_script(command_line: &str) -> String {
+    let argument = command_line.replace('\'', "''");
+    format!(
+        "$psi = New-Object System.Diagnostics.ProcessStartInfo; $psi.FileName = $env:ComSpec; $psi.Arguments = '{}'; $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden; $psi.CreateNoWindow = $true; $psi.UseShellExecute = $false; [System.Diagnostics.Process]::Start($psi) | Out-Null",
+        argument
+    )
+}
+
+fn hidden_interactive_exec(command_line: &str) -> String {
+    let script = interactive_process_script(command_line);
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let encoded = base64_bytes(&utf16);
+    format!(
+        "<Exec><Command>C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe</Command><Arguments>-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {}</Arguments></Exec>",
+        encoded
+    )
+}
+
 fn interactive_task_xml(username: &str, command_line: &str) -> String {
     format!(
         r##"<?xml version="1.0" encoding="UTF-16"?>
@@ -4131,6 +4546,50 @@ fn interactive_task_xml(username: &str, command_line: &str) -> String {
 </Task>"##,
         xml_escape(username),
         xml_escape(&format!("/d /c {}", command_line))
+    )
+}
+
+fn interactive_task_xml_checked(
+    username: &str,
+    command_line: &str,
+    expected_image: &str,
+    should_be_running: bool,
+) -> String {
+    let script =
+        verified_interactive_process_script(command_line, expected_image, should_be_running);
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let encoded = base64_bytes(&utf16);
+    let action = format!(
+        "<Exec><Command>C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe</Command><Arguments>-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {}</Arguments></Exec>",
+        encoded
+    );
+    format!(
+        r##"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+ <Principals><Principal id="Author"><UserId>{}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+ <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowStartOnDemand>true</AllowStartOnDemand><ExecutionTimeLimit>PT1M</ExecutionTimeLimit><Enabled>true</Enabled></Settings>
+ <Actions Context="Author">{}</Actions>
+</Task>"##,
+        xml_escape(username),
+        action
+    )
+}
+
+fn verified_interactive_process_script(
+    command_line: &str,
+    expected_image: &str,
+    should_be_running: bool,
+) -> String {
+    let process_name = expected_image
+        .strip_suffix(".exe")
+        .or_else(|| expected_image.strip_suffix(".EXE"))
+        .unwrap_or(expected_image)
+        .replace('\'', "''");
+    let cmd_arguments = command_line.replace('\'', "''");
+    let should_run = if should_be_running { "$true" } else { "$false" };
+    format!(
+        "$psi = New-Object System.Diagnostics.ProcessStartInfo; $psi.FileName = $env:ComSpec; $psi.Arguments = '{}'; $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden; $psi.CreateNoWindow = $true; $psi.UseShellExecute = $false; $p = [System.Diagnostics.Process]::Start($psi); if ($null -eq $p) {{ exit 75 }}; $p.WaitForExit(); if (${} -and $p.ExitCode -ne 0) {{ exit 73 }}; Start-Sleep -Milliseconds 750; $running = @(Get-Process -Name '{}' -ErrorAction SilentlyContinue).Count -gt 0; if ({} -and -not $running) {{ exit 72 }}; if ((-not {}) -and $running) {{ exit 74 }}; exit 0",
+        cmd_arguments, should_run, process_name, should_run, should_run
     )
 }
 
@@ -4338,6 +4797,7 @@ fn queue_interactive_command(
     expected_image: &str,
     command_line: &str,
 ) -> ActionResult {
+    let should_be_running = !action.to_ascii_lowercase().contains("close");
     let mut result = queue_interactive_task(
         c,
         ip,
@@ -4345,7 +4805,12 @@ fn queue_interactive_command(
         prefix,
         action,
         expected_image,
-        true,
+        should_be_running,
+        // Run the app command directly from a short-lived interactive task. The
+        // extra PowerShell process-verification wrapper returned Task Scheduler
+        // result 0x1 on real endpoints even when the command itself was valid.
+        // Task Scheduler success is reported as command completion, not proof that
+        // a window reached the foreground.
         |user| interactive_task_xml(user, command_line),
     );
     if result.ok {
@@ -5132,13 +5597,15 @@ pub fn launch_approved_app(c: &Creds, ip: &str, command: &str) -> ActionResult {
                 ));
         }
         let name = unique_task_name("LACOpenApp", ip);
+        let action = hidden_interactive_exec(&format!("/d /c start \"\" {}", exe));
         let xml = format!(
             r##"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
  <Principals><Principal id="Author"><GroupId>S-1-5-32-545</GroupId><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><AllowStartOnDemand>true</AllowStartOnDemand><ExecutionTimeLimit>PT1M</ExecutionTimeLimit><Enabled>true</Enabled></Settings>
- <Actions Context="Author"><Exec><Command>cmd.exe</Command><Arguments>/d /c start "" {exe}</Arguments></Exec></Actions>
-</Task>"##
+ <Actions Context="Author">{}</Actions>
+</Task>"##,
+            action
         );
         if let Err(e) = create_task_xml(ip, &name, &xml) {
             return ActionResult::new(
@@ -5546,6 +6013,60 @@ pub fn uninstall_msi(c: &Creds, ip: &str, product_code: &str) -> ActionResult {
         return unsupported(ip, "software uninstall");
     }
     run_msi_task(c, ip, None, Some(product_code))
+}
+
+/// Resolve an exact installed-program display name through the existing read-only
+/// inventory path, then invoke the same confirmed MSI uninstall path by ProductCode.
+/// No broad wildcard/name-driven installer command is executed on the target.
+pub fn uninstall_msi_by_name(c: &Creds, ip: &str, target: &str, name: &str) -> ActionResult {
+    let requested = name.trim();
+    if requested.is_empty() {
+        return ActionResult::new(ip, "software uninstall", false, "Enter an application name")
+            .panel();
+    }
+    let inventory = installed_programs(c, ip, target);
+    if !inventory.ok {
+        return ActionResult::new(
+            ip,
+            "software uninstall",
+            false,
+            format!(
+                "Could not find '{}' in installed-program inventory",
+                requested
+            ),
+        )
+        .hint(inventory.hint)
+        .raw(inventory.raw)
+        .panel();
+    }
+    let Some(app) = inventory
+        .installed_apps
+        .iter()
+        .find(|app| app.name.trim().eq_ignore_ascii_case(requested))
+    else {
+        return ActionResult::new(
+            ip,
+            "software uninstall",
+            false,
+            format!("No exact installed application named '{}' was found", requested),
+        )
+        .hint(Some("Scan Installed Programs and copy the displayed application name exactly. Only MSI applications with a ProductCode can be removed by this tool.".into()))
+        .panel();
+    };
+    let Some(product_code) = app.product_code.clone() else {
+        return ActionResult::new(
+            ip,
+            "software uninstall",
+            false,
+            format!("'{}' is not listed as an MSI application", app.name),
+        )
+        .hint(Some("This uninstall control supports MSI ProductCodes only. Use the software publisher's approved uninstall method for EXE or store applications.".into()))
+        .panel();
+    };
+    let mut result = uninstall_msi(c, ip, &product_code);
+    result.action = "software uninstall".into();
+    result.message = format!("{}: {}", app.name, result.message);
+    result
 }
 
 /// One `HKEY_...` block of `reg query ... /s` output -> (DisplayName, DisplayVersion).
@@ -6062,6 +6583,7 @@ fn parse_tasklist_csv(text: &str) -> Vec<ProcRow> {
                 name: cols[0].to_string(),
                 pid: cols[1].to_string(),
                 mem_kb: cols[4].trim_end_matches(" K").replace(',', ""),
+                status: cols.get(5).copied().unwrap_or("Unknown").to_string(),
             });
         }
     }
@@ -6082,6 +6604,7 @@ fn ssh_process_rows(text: &str) -> Vec<ProcRow> {
                 pid: pid.to_string(),
                 name: name.to_string(),
                 mem_kb: mem.to_string(),
+                status: "Unknown".to_string(),
             })
         })
         .collect()
@@ -6127,9 +6650,13 @@ pub fn list_processes(c: &Creds, ip: &str, target: &str) -> ActionResult {
     }
     with_session(c, ip, "processes", || {
         let srv = format!("/s:{}", target);
-        let o = run("tasklist", &[srv.as_str(), "/fo", "csv"], 12);
+        // tasklist is a local executable that authenticates to the remote host. Run it
+        // in the same alternate network-logon scope used by other profile-aware actions.
+        let o = with_credentials(c, || {
+            run("tasklist", &[srv.as_str(), "/fo", "csv", "/v"], 12)
+        });
         let mut rows = parse_tasklist_csv(&o.text);
-        let mut raw = cmd_note(&format!("tasklist /s {} /fo csv", target), &o.text);
+        let mut raw = cmd_note(&format!("tasklist /s {} /fo csv /v", target), &o.text);
         let mut partial = !o.ok && !rows.is_empty();
 
         // tasklist's remote query depends on remote management/WMI paths. If it fails
@@ -6294,7 +6821,7 @@ pub fn open_file_manager(c: &Creds, ip: &str, target: &str) -> ActionResult {
     if !IS_WINDOWS {
         return unsupported(ip, "file manager");
     }
-    let share = format!(r"\\{}\c$", target);
+    let mut share = format!(r"\\{}\c$", target);
     if let Ok(addr) = ip.parse::<Ipv4Addr>() {
         if !port_open(addr, 445) {
             return ActionResult::new(ip, "file manager", false, "SMB port 445 is not reachable")
@@ -6302,17 +6829,121 @@ pub fn open_file_manager(c: &Creds, ip: &str, target: &str) -> ActionResult {
         }
     }
     if c.is_set() {
-        // The action worker runs in an isolated network-credentials logon session.
-        // Avoid net.exe's /user password arguments and leave unrelated user sessions alone.
-        let o = run("net", &["use", share.as_str()], 4);
+        // IPC$, C$, and Explorer must share one LOGON_NETCREDENTIALS_ONLY logon
+        // session. Separate `run(net use ...)` calls create separate LSA sessions, so
+        // Explorer could otherwise lose the share connection and prompt with the
+        // operator's Windows login. The supplied password stays in memory and is never
+        // placed in a command line.
+        let hosts = if target == ip {
+            vec![target]
+        } else {
+            vec![target, ip]
+        };
+        let hosts_ps = hosts
+            .iter()
+            .map(|host| format!("'{}'", host.replace('\'', "''")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        // Use the network provider API without CONNECT_INTERACTIVE or CONNECT_PROMPT.
+        // `net use` can display an OS credential dialog after IPC$ succeeded but C$ was
+        // denied, which is confusing in a bulk-action workflow and yields error 1223 when
+        // canceled. This reports the real share result without prompting or exposing the
+        // password on a command line. The helper runs in this action's network-only logon.
+        let script = r##"
+$ErrorActionPreference='Stop'
+$src=@'
+using System;
+using System.Runtime.InteropServices;
+[StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+public struct LAC_NETRESOURCE {
+  public int dwScope; public int dwType; public int dwDisplayType; public int dwUsage;
+  [MarshalAs(UnmanagedType.LPWStr)] public string lpLocalName;
+  [MarshalAs(UnmanagedType.LPWStr)] public string lpRemoteName;
+  [MarshalAs(UnmanagedType.LPWStr)] public string lpComment;
+  [MarshalAs(UnmanagedType.LPWStr)] public string lpProvider;
+}
+public static class LAC_WNet {
+  [DllImport("mpr.dll", CharSet=CharSet.Unicode)]
+  public static extern int WNetAddConnection2(ref LAC_NETRESOURCE resource, string password, string username, int flags);
+}
+'@
+Add-Type -TypeDefinition $src
+$notes=New-Object System.Collections.Generic.List[string]
+foreach($h in @(__HOSTS__)) {
+  $nr=New-Object LAC_NETRESOURCE; $nr.dwType=1
+  $nr.lpRemoteName='\\'+$h+'\IPC$'
+  $code=[LAC_WNet]::WNetAddConnection2([ref]$nr,$null,$null,4)
+  if($code -ne 0) { $notes.Add(('IPC '+$h+' (Windows error '+$code+'): '+([ComponentModel.Win32Exception]::new($code).Message)); continue }
+  Write-Output ('LAC_IPC_OK:'+ $h)
+  $nr.lpRemoteName='\\'+$h+'\c$'
+  $code=[LAC_WNet]::WNetAddConnection2([ref]$nr,$null,$null,4)
+  if($code -eq 0) {
+    $share='\\'+$h+'\c$'
+    Start-Process -FilePath 'explorer.exe' -ArgumentList @('/separate',$share)
+    Write-Output ('LAC_CSHARE_OK:'+ $h); exit 0
+  }
+  $notes.Add(('C$ '+$h+' (Windows error '+$code+'): '+([ComponentModel.Win32Exception]::new($code).Message))
+}
+[Console]::Error.WriteLine(($notes -join [Environment]::NewLine)); exit 5
+"##.replace("__HOSTS__", &hosts_ps);
+        let o = run(
+            "powershell.exe",
+            &["-NoProfile", "-NonInteractive", "-Command", script.as_str()],
+            15,
+        );
         if !o.ok {
-            return ActionResult::new(ip, "file manager", false, "Could not connect to the admin share")
-                .hint(explain(&o.text).or(Some(
-                    "The C$ admin share may be disabled, or this account isn't an admin on that PC. Windows Home editions don't have admin shares at all."
-                        .to_string(),
-                )))
-                .raw(o.text);
+            let hint = if o.timed_out {
+                "SMB authentication succeeded, but access to C$ timed out. Check whether the target exposes administrative shares and whether this account is authorized for remote administration.".to_string()
+            } else if o.text.contains("LAC_IPC_OK:")
+                && (o.text.contains("1223") || o.text.to_lowercase().contains("invalid for"))
+            {
+                "The selected host profile authenticated to IPC$, then Windows requested another credential for C$. That prompt was canceled; LAN Admin Central did not switch to your laptop's signed-in account. Confirm the target account is allowed to use its administrative share and review the target's remote UAC policy.".to_string()
+            } else if o.text.contains("LAC_IPC_OK:") {
+                "The selected host profile authenticated to IPC$, but the target denied the C$ administrative share. This indicates share authorization or target policy, not fallback to your laptop account.".to_string()
+            } else {
+                format!(
+                    "The selected host profile could not establish SMB access to the target. {}",
+                    explain(&o.text).unwrap_or_else(|| first_line(&o.text))
+                )
+            };
+            let detail = o
+                .text
+                .lines()
+                .filter(|line| {
+                    !line.contains("invalid for") && !line.contains("Enter the username")
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            return ActionResult::new(
+                ip,
+                "file manager",
+                false,
+                if o.text.contains("LAC_IPC_OK:") {
+                    "Selected profile reached SMB; C$ access was denied"
+                } else {
+                    "Could not connect using the selected host profile"
+                },
+            )
+            .hint(Some(hint))
+            .raw(detail);
         }
+        let used_host = o
+            .text
+            .lines()
+            .find_map(|line| line.strip_prefix("LAC_CSHARE_OK:"))
+            .unwrap_or(target)
+            .trim();
+        share = format!(r"\\{}\c$", used_host);
+        return ActionResult::new(
+            ip,
+            "file manager",
+            true,
+            format!("File Manager is opening on this PC, browsing {}", share),
+        )
+        .hint(Some(format!(
+            "SMB authentication and Explorer use this host's selected network profile ({}). This is the real C$ share; file changes are real.",
+            c.qualified()
+        )));
     } else {
         // Do not report success merely because Explorer launched. Establish the share
         // using this Windows logon first so access denied/network failures appear here.
@@ -6340,32 +6971,6 @@ pub fn open_file_manager(c: &Creds, ip: &str, target: &str) -> ActionResult {
             .raw(o.text);
         }
     }
-    if c.is_set() {
-        // Launch a separate Explorer window from the isolated credentials process tree;
-        // ordinary ShellExecute would hand the UNC path to the operator's existing shell.
-        let ps_script = format!(
-            "Start-Process -FilePath 'explorer.exe' -ArgumentList @('/separate', '{}')",
-            share.replace('\'', "''")
-        );
-        let o = run(
-            "powershell",
-            &["-NoProfile", "-NonInteractive", "-Command", &ps_script],
-            8,
-        );
-        return if o.ok {
-            ActionResult::new(ip, "file manager", true, format!("File Manager is opening on this PC, browsing {}", share))
-                .hint(Some("Explorer was started with this host's selected network credential profile. This is the real C$ share; file changes are real.".to_string()))
-        } else {
-            ActionResult::new(ip, "file manager", false, "Could not open the admin share")
-                .hint(
-                    explain(&o.text).or(Some(
-                        "Check the target's admin share and the account's remote access rights."
-                            .to_string(),
-                    )),
-                )
-                .raw(o.text)
-        };
-    }
     let mut cmd = new_cmd("explorer.exe");
     cmd.arg(&share);
     cmd.stdin(Stdio::null())
@@ -6384,6 +6989,18 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
+    #[test]
+    fn event_queries_advance_by_record_id_without_losing_event_filters() {
+        assert_eq!(
+            event_id_query(&[41, 1001, 6008], Some(789)),
+            "/q:*[System[(EventID=41 or EventID=1001 or EventID=6008) and EventRecordID > 789]]"
+        );
+        assert_eq!(
+            event_id_query(&[1000, 1002], None),
+            "/q:*[System[(EventID=1000 or EventID=1002)]]"
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn alternate_network_logon_runs_local_command_and_captures_output() {
@@ -6394,7 +7011,7 @@ mod tests {
             user: std::env::var("USERNAME").unwrap_or_else(|_| "codex-test".to_string()),
             pass: "not-used-by-local-test".to_string(),
         };
-        let mut cmd = new_cmd("cmd.exe");
+        let mut cmd = new_cmd("cmd");
         cmd.args(["/d", "/c", "echo LAC_ALT_NETWORK_LOGON_OK"]);
         let out = run_cmd_with_network_creds(cmd, Duration::from_secs(10), &creds);
         assert!(out.ok, "{}", out.text);
@@ -6403,6 +7020,49 @@ mod tests {
             "{}",
             out.text
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn credentialed_gui_launcher_returns_without_waiting_for_child_exit() {
+        let creds = Creds {
+            domain: std::env::var("USERDOMAIN").unwrap_or_else(|_| ".".to_string()),
+            user: std::env::var("USERNAME").unwrap_or_else(|_| "codex-test".to_string()),
+            pass: "not-used-by-local-test".to_string(),
+        };
+        let out = with_credentials(&creds, || {
+            start_console_with_network_credentials(
+                "cmd.exe",
+                &[
+                    "/d".to_string(),
+                    "/c".to_string(),
+                    "exit".to_string(),
+                    "0".to_string(),
+                ],
+            )
+        });
+        assert!(out.ok, "{}", out.text);
+        assert!(out.text.contains("process started"), "{}", out.text);
+    }
+
+    #[test]
+    fn credential_errors_distinguish_local_process_failure_from_bad_password() {
+        let launch =
+            explain("could not start command with alternate network credentials (Windows error 2)")
+                .unwrap();
+        assert!(launch.contains("local Windows command"));
+        assert!(!launch.contains("Wrong username or password"));
+        let auth = explain(
+            "System error 1326 has occurred. Logon failure: unknown user name or bad password.",
+        )
+        .unwrap();
+        assert!(auth.contains("Windows rejected the selected remote account"));
+        let systeminfo_auth = explain("ERROR: The user name or password is incorrect.").unwrap();
+        assert!(systeminfo_auth.contains("Windows rejected the selected remote account"));
+        let domain =
+            explain("System error 1311 has occurred. No logon servers available.").unwrap();
+        assert!(domain.contains("domain controller"));
+        assert!(domain.contains("not evidence of a bad password"));
     }
 
     #[test]
@@ -6478,6 +7138,15 @@ mod tests {
         assert_eq!(
             preferred_remote_target("192.0.2.94", "192.0.2.94"),
             ("192.0.2.94", None)
+        );
+    }
+
+    #[test]
+    fn remote_management_console_arguments_keep_the_target_attached() {
+        assert_eq!(event_viewer_args("LAB-PC-01"), vec!["LAB-PC-01"]);
+        assert_eq!(
+            services_console_args("192.0.2.40"),
+            vec!["services.msc", "/computer=192.0.2.40"]
         );
     }
 
@@ -6631,7 +7300,7 @@ mod tests {
             "start \"\" \"C:\\Program Files\\VideoLAN\\VLC\\vlc.exe\"",
         );
         assert!(direct_xml.contains("<Command>C:\\Windows\\System32\\cmd.exe</Command>"));
-        assert!(!direct_xml.contains("powershell.exe"));
+        assert!(direct_xml.contains("/d /c start"));
     }
 
     #[test]
@@ -6679,7 +7348,8 @@ mod tests {
         assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
         assert!(!xml.contains("<LogonType>Group</LogonType>"));
         assert!(xml.contains("<Command>C:\\Windows\\System32\\cmd.exe</Command>"));
-        assert!(xml.contains("&amp;b=2"));
+        assert!(xml.contains("/d /c start"));
+        assert!(xml.contains("https://example.test/?a=1&amp;b=2"));
         assert!(!xml.contains("<LogonType>ServiceAccount</LogonType>"));
         let command = app_start_command("chrome.exe", "https://example.test/?a=1&b=2", true);
         assert!(command.contains("Google\\Chrome\\Application\\chrome.exe"));
@@ -6704,7 +7374,7 @@ mod tests {
 
     #[test]
     fn targets() {
-        assert_eq!(expand_targets("192.168.1.0/24").unwrap().len(), 254);
+        assert_eq!(expand_targets("192.0.2.0/24").unwrap().len(), 254);
         assert_eq!(expand_targets("10.0.0.5-8").unwrap().len(), 4);
         assert_eq!(
             expand_targets("10.0.0.1, 10.0.0.1 10.0.0.2").unwrap().len(),
@@ -6864,11 +7534,12 @@ DISPLAY_NAME: Print Spooler
 
     #[test]
     fn tasklist_csv_parsing() {
-        let text = "\"Image Name\",\"PID\",\"Session Name\",\"Session#\",\"Mem Usage\"\n\"notepad.exe\",\"4821\",\"Console\",\"1\",\"12,345 K\"\n";
+        let text = "\"Image Name\",\"PID\",\"Session Name\",\"Session#\",\"Mem Usage\",\"Status\",\"User Name\",\"CPU Time\",\"Window Title\"\n\"notepad.exe\",\"4821\",\"Console\",\"1\",\"12,345 K\",\"Not Responding\",\"DEMO\\user\",\"0:00:01\",\"Untitled - Notepad\"\n";
         let rows = parse_tasklist_csv(text);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "notepad.exe");
         assert_eq!(rows[0].pid, "4821");
         assert_eq!(rows[0].mem_kb, "12,345".replace(',', ""));
+        assert_eq!(rows[0].status, "Not Responding");
     }
 }

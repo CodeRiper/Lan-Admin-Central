@@ -1,7 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod collect;
+mod events;
+mod fetch;
+mod live;
+mod live_ui;
 mod model;
 mod ops;
+mod store;
+mod ui;
 
 use eframe::egui::{self, Color32, RichText};
 use model::*;
@@ -10,21 +17,26 @@ use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-const GREEN: Color32 = Color32::from_rgb(70, 190, 110);
-const RED: Color32 = Color32::from_rgb(220, 90, 90);
-const GREY: Color32 = Color32::from_rgb(140, 140, 150);
-const BLUE: Color32 = Color32::from_rgb(45, 110, 190);
-const ORANGE: Color32 = Color32::from_rgb(200, 120, 30);
-const DARKRED: Color32 = Color32::from_rgb(170, 50, 50);
-const TEAL: Color32 = Color32::from_rgb(30, 130, 130);
-const SLATE: Color32 = Color32::from_rgb(70, 75, 90);
+const GREEN: Color32 = ui::theme::OK;
+const RED: Color32 = ui::theme::ERROR;
+const GREY: Color32 = ui::theme::MUTED;
+const BLUE: Color32 = ui::theme::ACCENT;
+const ORANGE: Color32 = ui::theme::WARNING;
+const DARKRED: Color32 = ui::theme::ERROR;
+const TEAL: Color32 = ui::theme::ACCENT;
+const SLATE: Color32 = ui::theme::BORDER;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     All,
     Online,
     Offline,
+    LiveMonitor,
+    Monitoring,
+    Actions,
+    ActivityLog,
 }
 
 struct ResultEntry {
@@ -33,6 +45,66 @@ struct ResultEntry {
     title: String,
     text: String,
     msi_products: Vec<(String, String)>,
+    installed_apps: Vec<InstalledApp>,
+}
+
+struct RunningAction {
+    label: String,
+    hosts: Vec<String>,
+    started: Instant,
+    stop: Arc<AtomicBool>,
+    finished: usize,
+    succeeded: usize,
+    failed: usize,
+}
+
+fn monitor_db_path() -> std::path::PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("LanAdminCentral").join("monitor.db")
+}
+
+fn open_monitor_db() -> rusqlite::Result<rusqlite::Connection> {
+    let path = monitor_db_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let conn = rusqlite::Connection::open(path)?;
+    // Keep legacy tables for existing installations; new collection writes
+    // only to the event-centric tables created by store::migrate.
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS monitor_snapshots(id INTEGER PRIMARY KEY AUTOINCREMENT,ip TEXT NOT NULL,collected_at TEXT NOT NULL,ok INTEGER NOT NULL,summary TEXT NOT NULL,event_text TEXT NOT NULL); CREATE TABLE IF NOT EXISTS monitor_cursors(ip TEXT NOT NULL,channel TEXT NOT NULL,record_id INTEGER NOT NULL,PRIMARY KEY(ip,channel));")?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS monitor_snapshots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ip TEXT NOT NULL,
+            collected_at TEXT NOT NULL,
+            ok INTEGER NOT NULL,
+            summary TEXT NOT NULL,
+            event_text TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_monitor_snapshots_ip ON monitor_snapshots(ip, id DESC);",
+    )?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS monitor_cursors (
+            ip TEXT NOT NULL,
+            channel TEXT NOT NULL,
+            record_id INTEGER NOT NULL,
+            PRIMARY KEY(ip, channel)
+        );",
+    )?;
+    Ok(conn)
+}
+
+fn read_audit_store() -> (Vec<store::StoredEvent>, Vec<store::Health>) {
+    let Ok(db) = open_monitor_db() else {
+        return (Vec::new(), Vec::new());
+    };
+    let _ = store::migrate(&db);
+    (
+        store::events(&db).unwrap_or_default(),
+        store::health(&db).unwrap_or_default(),
+    )
 }
 
 struct App {
@@ -54,16 +126,37 @@ struct App {
     scan_range: HashSet<u32>,
     sparse: bool,
     name_edit: String,
-    bulk_cancels: HashMap<u64, Arc<AtomicBool>>,
+    bulk_cancels: HashMap<u64, RunningAction>,
     next_bulk_id: u64,
 
     tab: Tab,
     filter: String,
+    activity_log_filter: String,
+    map_zoom: f32,
+    endpoint_picker_filter: String,
+    endpoint_picker_status: String,
+    live: live::LiveMonitor,
+    live_detail: Option<String>,
+    live_detail_tab: String,
+    live_process_filter: String,
+    live_process_sort: String,
+    audit_rows: Vec<store::StoredEvent>,
+    audit_health: Vec<store::Health>,
+    audit_in_flight: HashSet<String>,
+    audit_host_due: HashMap<String, Instant>,
+    audit_filter: String,
+    audit_category: String,
+    audit_view: String,
+    audit_user_filter: String,
+    audit_app_filter: String,
+    audit_time_range: String,
+    audit_selected_key: Option<(String, String, u64, String)>,
 
     creds: Creds,
     host_creds: HashMap<String, Creds>,
     cred_edit: Creds,
     cred_apply_selected: bool,
+    reveal_cred_password: bool,
     show_creds: bool,
     test_ip: String,
 
@@ -85,6 +178,7 @@ struct App {
     quick_text_app: String,
     quick_apps: Vec<InstalledApp>,
     quick_apps_host: String,
+    quick_apps_status: Option<String>,
     quick_app_selected: Option<usize>,
     quick_manual_app: String,
     quick_web_input: String,
@@ -94,7 +188,12 @@ struct App {
     svc_name: String,
     show_proc: bool,
     proc_target: String,
+    proc_only_unresponsive: bool,
     process_rows: Vec<(String, ProcessInfo)>,
+    process_poll_pending: usize,
+    process_status: HashMap<String, (bool, String)>,
+    process_poll_interval_secs: u64,
+    process_poll_had_failure: bool,
     show_evtlog: bool,
     evtlog_name: String,
     evtlog_count: u32,
@@ -104,6 +203,7 @@ struct App {
     exe_args: String,
     exe_per_user: bool,
     uninstall_code: String,
+    uninstall_name: String,
 
     show_add: bool,
     add_text: String,
@@ -117,13 +217,17 @@ struct App {
 
     log: Vec<String>,
     show_log: bool,
+    minimized_windows: HashSet<String>,
 }
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1320.0, 800.0])
-            .with_min_inner_size([980.0, 560.0]),
+            .with_inner_size([1360.0, 760.0])
+            .with_min_inner_size([1100.0, 640.0])
+            .with_resizable(true)
+            .with_maximize_button(true)
+            .with_icon(Arc::new(ui::icons::app_icon())),
         ..Default::default()
     };
     eframe::run_native(
@@ -141,11 +245,92 @@ fn action_button(ui: &mut egui::Ui, text: &str, color: Color32) -> bool {
     .clicked()
 }
 
+fn dialog_titlebar(ui: &mut egui::Ui, title: &str) -> (bool, bool) {
+    let mut minimize = false;
+    let mut close = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).strong().size(17.0));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add_sized([26.0, 24.0], egui::Button::new("×"))
+                .on_hover_text("Close window")
+                .clicked()
+            {
+                close = true;
+            }
+            if ui
+                .add_sized([26.0, 24.0], egui::Button::new("—"))
+                .on_hover_text("Minimize to the bottom bar")
+                .clicked()
+            {
+                minimize = true;
+            }
+        });
+    });
+    ui.separator();
+    (minimize, close)
+}
+
+fn compact_event_cell(value: &str, max_chars: usize) -> String {
+    let mut chars = value.chars();
+    let compact: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{}…", compact)
+    } else {
+        compact
+    }
+}
+
+fn fmt_bytes(bytes: u64) -> String {
+    if bytes >= 1_073_741_824 {
+        format!("{:.1} GB", bytes as f64 / 1_073_741_824.0)
+    } else if bytes >= 1_048_576 {
+        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+fn fmt_rate(bytes_per_sec: u64) -> String {
+    format!("{}/s", fmt_bytes(bytes_per_sec))
+}
+fn local_event_time(utc: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(utc)
+        .map(|t| {
+            t.with_timezone(&chrono::Local)
+                .format("%d %b %Y %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_else(|_| "Time unavailable".into())
+}
+
+fn csv_cell(value: &str) -> String {
+    format!("\"{}\"", value.replace('"', "\"\""))
+}
+
+fn inventory_status_message(message: &str, hint: Option<&str>) -> Option<String> {
+    let detail = hint.unwrap_or(message).to_ascii_lowercase();
+    if message.to_ascii_lowercase().contains("partial") {
+        Some(
+            if detail.contains("1311") || detail.contains("domain isn't available") {
+                "Some entries were read, but the full scan could not access the target share: Windows cannot reach the domain controller (error 1311). See the execution log for details.".into()
+            } else {
+                "Some entries were read, but the full registry scan did not finish. See the execution log for details.".into()
+            },
+        )
+    } else if message.to_ascii_lowercase().contains("could not read") {
+        Some("The target did not return its installed-program list. See the execution log for details.".into())
+    } else {
+        None
+    }
+}
+
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let (tx_raw, rx) = mpsc::channel();
         let tx = Tx::new(tx_raw, cc.egui_ctx.clone());
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        ui::theme::install(&cc.egui_ctx);
         let id_tx = tx.clone();
         std::thread::spawn(move || id_tx.send(Event::Identity(ops::identity())));
         let mut app = App {
@@ -169,12 +354,35 @@ impl App {
             name_edit: String::new(),
             bulk_cancels: HashMap::new(),
             next_bulk_id: 1,
+            // Start in the new monitoring workspace so the first launch shows the
+            // endpoint-health feature rather than the legacy inventory table.
             tab: Tab::All,
             filter: String::new(),
+            activity_log_filter: String::new(),
+            map_zoom: 1.0,
+            endpoint_picker_filter: String::new(),
+            endpoint_picker_status: "All endpoints".to_string(),
+            live: live::LiveMonitor::default(),
+            live_detail: None,
+            live_detail_tab: "Overview".into(),
+            live_process_filter: String::new(),
+            live_process_sort: "CPU".into(),
+            audit_rows: Vec::new(),
+            audit_health: Vec::new(),
+            audit_in_flight: HashSet::new(),
+            audit_host_due: HashMap::new(),
+            audit_filter: String::new(),
+            audit_category: "All".into(),
+            audit_view: "Timeline".into(),
+            audit_user_filter: String::new(),
+            audit_app_filter: String::new(),
+            audit_time_range: "24 hours".into(),
+            audit_selected_key: None,
             creds: Creds::default(),
             host_creds: HashMap::new(),
             cred_edit: Creds::default(),
             cred_apply_selected: false,
+            reveal_cred_password: false,
             show_creds: false,
             test_ip: String::new(),
             show_msg: false,
@@ -193,6 +401,7 @@ impl App {
             quick_text_app: String::new(),
             quick_apps: Vec::new(),
             quick_apps_host: String::new(),
+            quick_apps_status: None,
             quick_app_selected: None,
             quick_manual_app: String::new(),
             quick_web_input: String::new(),
@@ -202,7 +411,12 @@ impl App {
             svc_name: String::new(),
             show_proc: false,
             proc_target: String::new(),
+            proc_only_unresponsive: false,
             process_rows: Vec::new(),
+            process_poll_pending: 0,
+            process_status: HashMap::new(),
+            process_poll_interval_secs: 5,
+            process_poll_had_failure: false,
             show_evtlog: false,
             evtlog_name: String::from("System"),
             evtlog_count: 20,
@@ -212,6 +426,7 @@ impl App {
             exe_args: String::new(),
             exe_per_user: true,
             uninstall_code: String::new(),
+            uninstall_name: String::new(),
             show_add: false,
             add_text: String::new(),
             results: Vec::new(),
@@ -220,8 +435,21 @@ impl App {
             details: None,
             confirm: None,
             log: Vec::new(),
-            show_log: true,
+            show_log: false,
+            minimized_windows: HashSet::new(),
         };
+        if let Ok(db) = open_monitor_db() {
+            let _ = store::migrate(&db);
+            let tx = app.tx.clone();
+            std::thread::spawn(move || {
+                let (rows, health) = read_audit_store();
+                tx.send(Event::AuditCollected {
+                    ip: String::new(),
+                    rows,
+                    health,
+                });
+            });
+        }
         app.log("Ready. Click 'My networks' (or type a range) and Scan, tick hosts, then use the actions on the left. Blank credentials use the current Windows login; workgroup PCs still require an account the target accepts.");
         app.log(format!("Audit log: {}", ops::audit_path().display()));
         app
@@ -268,6 +496,139 @@ impl App {
             .collect();
         v.sort();
         v.into_iter().map(|i| i.to_string()).collect()
+    }
+
+    fn ui_endpoint_picker(&mut self, ui: &mut egui::Ui, id: &'static str) {
+        let selected_count = self.selected.len();
+        let endpoints: Vec<Device> = self.devices.values().cloned().collect();
+        egui::CollapsingHeader::new(format!("Targets · {} selected", selected_count))
+            .id_salt(id)
+            .default_open(true)
+            .show(ui, |ui| {
+                if endpoints.is_empty() {
+                    ui.label(
+                        RichText::new("No endpoints loaded. Scan a network first.").color(GREY),
+                    );
+                    if ui.button("Go to Network").clicked() {
+                        self.tab = Tab::All;
+                    }
+                    return;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.endpoint_picker_filter)
+                            .desired_width(190.0)
+                            .hint_text("Filter endpoints"),
+                    );
+                    egui::ComboBox::from_id_salt((id, "status"))
+                        .selected_text(&self.endpoint_picker_status)
+                        .show_ui(ui, |ui| {
+                            for filter in ["All endpoints", "Online", "Offline"] {
+                                ui.selectable_value(
+                                    &mut self.endpoint_picker_status,
+                                    filter.to_string(),
+                                    filter,
+                                );
+                            }
+                        });
+                    if ui.button("Select online").clicked() {
+                        let q = self.endpoint_picker_filter.trim().to_lowercase();
+                        self.selected.extend(
+                            endpoints
+                                .iter()
+                                .filter(|d| {
+                                    d.status == Status::Online
+                                        && (q.is_empty()
+                                            || d.ip.to_string().contains(&q)
+                                            || d.hostname
+                                                .as_deref()
+                                                .unwrap_or("")
+                                                .to_lowercase()
+                                                .contains(&q))
+                                })
+                                .map(|d| d.ip),
+                        );
+                    }
+                    if ui.button("Select all shown").clicked() {
+                        let q = self.endpoint_picker_filter.trim().to_lowercase();
+                        self.selected.extend(
+                            endpoints
+                                .iter()
+                                .filter(|d| {
+                                    (self.endpoint_picker_status == "All endpoints"
+                                        || (self.endpoint_picker_status == "Online"
+                                            && d.status == Status::Online)
+                                        || (self.endpoint_picker_status == "Offline"
+                                            && d.status == Status::Offline))
+                                        && (q.is_empty()
+                                            || d.ip.to_string().contains(&q)
+                                            || d.hostname
+                                                .as_deref()
+                                                .unwrap_or("")
+                                                .to_lowercase()
+                                                .contains(&q))
+                                })
+                                .map(|d| d.ip),
+                        );
+                    }
+                    if ui.button("Clear").clicked() {
+                        self.selected.clear();
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        let q = self.endpoint_picker_filter.trim().to_lowercase();
+                        for device in &endpoints {
+                            let name = device.hostname.as_deref().unwrap_or("Name unavailable");
+                            if self.endpoint_picker_status == "Online"
+                                && device.status != Status::Online
+                                || self.endpoint_picker_status == "Offline"
+                                    && device.status != Status::Offline
+                            {
+                                continue;
+                            }
+                            if !q.is_empty()
+                                && !device.ip.to_string().contains(&q)
+                                && !name.to_lowercase().contains(&q)
+                            {
+                                continue;
+                            }
+                            ui.horizontal(|ui| {
+                                let mut checked = self.selected.contains(&device.ip);
+                                if ui.checkbox(&mut checked, "").changed() {
+                                    if checked {
+                                        self.selected.insert(device.ip);
+                                    } else {
+                                        self.selected.remove(&device.ip);
+                                    }
+                                }
+                                let color = match device.status {
+                                    Status::Online => GREEN,
+                                    Status::Offline => GREY,
+                                    Status::Unknown => ORANGE,
+                                };
+                                ui.label(
+                                    RichText::new(if device.status == Status::Online {
+                                        "Online"
+                                    } else if device.status == Status::Offline {
+                                        "Offline"
+                                    } else {
+                                        "Unknown"
+                                    })
+                                    .small()
+                                    .strong()
+                                    .color(color),
+                                );
+                                ui.label(RichText::new(name).strong());
+                                ui.label(
+                                    RichText::new(device.ip.to_string()).monospace().color(GREY),
+                                );
+                            });
+                        }
+                    });
+            });
     }
 
     // ---------------- scanning ----------------
@@ -391,8 +752,11 @@ impl App {
 
     fn check_route(&mut self, ips: &[Ipv4Addr]) -> bool {
         if let Some(warning) = ops::route_conflict_for_targets(ips) {
+            let changed = self.route_warning.as_deref() != Some(warning.as_str());
             self.route_warning = Some(warning.clone());
-            self.log(format!("Network route conflict: {}", warning));
+            if changed {
+                self.log(format!("Network route conflict: {}", warning));
+            }
             false
         } else {
             self.route_warning = None;
@@ -429,7 +793,9 @@ impl App {
         }
         if panel {
             self.results.clear();
-            self.show_results = true;
+            // Installed-software inventory is rendered inside Software Management so
+            // scanning and choosing an MSI uninstall stay in the same workflow.
+            self.show_results = !(label == "Installed programs" && self.show_software);
             self.results_title = label.to_string();
         }
         self.log(format!(
@@ -438,7 +804,38 @@ impl App {
             ips.len(),
             ips.join(", ")
         ));
-        self.log(format!("Operator: {}", ops::identity()));
+        self.log(format!("Local operator: {}", ops::identity()));
+        if ips.len() <= 16 {
+            for ip in &ips {
+                let profile = self.host_creds.get(ip).unwrap_or(&self.creds);
+                let source = if self.host_creds.contains_key(ip) {
+                    "host profile"
+                } else if profile.is_set() {
+                    "default profile"
+                } else {
+                    "current Windows login"
+                };
+                self.log(format!(
+                    "Remote credential for {}: {} ({})",
+                    ip,
+                    if profile.is_set() {
+                        profile.qualified()
+                    } else {
+                        "current Windows login".to_string()
+                    },
+                    source
+                ));
+            }
+        } else {
+            let profiled = ips
+                .iter()
+                .filter(|ip| self.host_creds.contains_key(*ip))
+                .count();
+            self.log(format!(
+                "Remote credentials: {} host-specific profile(s); remaining hosts use the default profile or current Windows login",
+                profiled
+            ));
+        }
         let default_creds = Arc::new(self.creds.clone());
         let host_creds = Arc::new(self.host_creds.clone());
         let f = Arc::new(f);
@@ -446,7 +843,18 @@ impl App {
         let stop = Arc::new(AtomicBool::new(false));
         let run_id = self.next_bulk_id;
         self.next_bulk_id = self.next_bulk_id.wrapping_add(1).max(1);
-        self.bulk_cancels.insert(run_id, stop.clone());
+        self.bulk_cancels.insert(
+            run_id,
+            RunningAction {
+                label: label.to_string(),
+                hosts: ips.clone(),
+                started: Instant::now(),
+                stop: stop.clone(),
+                finished: 0,
+                succeeded: 0,
+                failed: 0,
+            },
+        );
         let done_tx = self.tx.clone();
         let work: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |ip: &str| {
             let creds = host_creds.get(ip).unwrap_or(&default_creds);
@@ -454,7 +862,7 @@ impl App {
             if panel {
                 r.panel = true;
             }
-            tx.send(Event::Result(r));
+            tx.send(Event::BulkResult(run_id, r));
         });
         ops::run_action_pool(
             ips,
@@ -528,6 +936,14 @@ impl App {
                 }
                 Event::Log(s) => self.log(s),
                 Event::Identity(s) => self.identity = s,
+                Event::Metrics { ip, result } => self.live.complete(&ip, result, Instant::now()),
+                Event::AuditCollected { ip, rows, health } => {
+                    if !ip.is_empty() {
+                        self.audit_in_flight.remove(&ip);
+                    }
+                    self.audit_rows = rows;
+                    self.audit_health = health;
+                }
                 Event::Arp(list) => {
                     let mut found = 0;
                     for (ip, mac) in list {
@@ -558,9 +974,33 @@ impl App {
                     }
                 }
                 Event::Result(r) => self.handle_result(r),
+                Event::BulkResult(id, r) => {
+                    if let Some(task) = self.bulk_cancels.get_mut(&id) {
+                        task.finished += 1;
+                        if r.ok {
+                            task.succeeded += 1;
+                        } else {
+                            task.failed += 1;
+                        }
+                    }
+                    self.handle_result(r);
+                }
                 Event::BulkDone(id) => {
-                    self.bulk_cancels.remove(&id);
-                    self.log("Bulk action queue finished. Already-running commands were allowed to finish; queued hosts were cancelled if Stop actions was used.");
+                    if let Some(task) = self.bulk_cancels.remove(&id) {
+                        let queued = task.hosts.len().saturating_sub(task.finished);
+                        let status = if task.stop.load(Ordering::Relaxed) {
+                            format!(
+                                "stopped; {} host(s) completed, {} queued host(s) cancelled",
+                                task.finished, queued
+                            )
+                        } else {
+                            format!("finished; {} host(s) completed", task.finished)
+                        };
+                        self.log(format!(
+                            "Task complete: {} · {} · {} succeeded · {} failed",
+                            task.label, status, task.succeeded, task.failed
+                        ));
+                    }
                 }
             }
         }
@@ -570,10 +1010,25 @@ impl App {
         if r.action == "processes" {
             self.process_rows
                 .extend(r.processes.iter().cloned().map(|row| (r.ip.clone(), row)));
+            let detail = r
+                .hint
+                .as_deref()
+                .filter(|hint| !hint.trim().is_empty())
+                .map(|hint| format!("{} · {}", r.message, hint))
+                .unwrap_or_else(|| r.message.clone());
+            self.process_status.insert(r.ip.clone(), (r.ok, detail));
+            self.process_poll_had_failure |= !r.ok;
+            self.process_poll_pending = self.process_poll_pending.saturating_sub(1);
+            if self.process_poll_pending == 0 {
+                self.process_poll_interval_secs =
+                    if self.process_poll_had_failure { 30 } else { 5 };
+                self.process_poll_had_failure = false;
+            }
         }
         if r.action == "installed programs" {
             self.quick_apps = r.installed_apps.clone();
             self.quick_apps_host = r.ip.clone();
+            self.quick_apps_status = inventory_status_message(&r.message, r.hint.as_deref());
             self.quick_app_selected = None;
         }
         if let Ok(addr) = r.ip.parse::<Ipv4Addr>() {
@@ -639,10 +1094,31 @@ impl App {
                 title: r.message.clone(),
                 text,
                 msi_products,
+                installed_apps: r.installed_apps.clone(),
             });
-        } else if !r.ok && !r.raw.trim().is_empty() {
-            for l in r.raw.lines().filter(|l| !l.trim().is_empty()).take(3) {
-                self.log(format!("        {}", l.trim()));
+        }
+        if !r.raw.trim().is_empty() {
+            let prefix = if r.panel {
+                "        output:"
+            } else {
+                "        detail:"
+            };
+            for line in r
+                .raw
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .take(16)
+            {
+                let line = line.trim();
+                let shortened: String = line.chars().take(600).collect();
+                self.log(format!("{} {}", prefix, shortened));
+            }
+            let line_count = r.raw.lines().filter(|line| !line.trim().is_empty()).count();
+            if line_count > 16 {
+                self.log(format!(
+                    "        … {} additional raw line(s) available in the result panel",
+                    line_count - 16
+                ));
             }
         }
     }
@@ -715,35 +1191,102 @@ impl App {
     fn ui_top(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.heading("LAN Admin Central");
+            ui.horizontal(|ui| {
+                ui::icons::paint(ui, ui::icons::Icon::Network, TEAL, 25.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("LAN Admin Central").size(17.0).strong());
+                    ui.label(
+                        RichText::new("ENDPOINT OPERATIONS")
+                            .size(9.0)
+                            .strong()
+                            .color(GREY),
+                    );
+                });
                 ui.separator();
-                ui.label("Targets:");
+                ui.label(
+                    RichText::new(match self.tab {
+                        Tab::All | Tab::Online | Tab::Offline => "NETWORK",
+                        Tab::LiveMonitor => "LIVE MONITOR",
+                        Tab::Monitoring => "CRASH REPORTS",
+                        Tab::Actions => "REMOTE ACTIONS",
+                        Tab::ActivityLog => "ACTIVITY LOG",
+                    })
+                    .small()
+                    .strong()
+                    .color(TEAL),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let selected_profiles = self
+                        .selected
+                        .iter()
+                        .filter(|ip| self.host_creds.contains_key(&ip.to_string()))
+                        .count();
+                    let credential_label = if selected_profiles > 0 {
+                        format!("{} host profile(s)", selected_profiles)
+                    } else if self.creds.is_set() {
+                        self.creds.qualified()
+                    } else {
+                        "Current Windows login".to_string()
+                    };
+                    if ui.button(&credential_label).clicked() {
+                        self.cred_edit = if selected_profiles == 1 {
+                            self.selected
+                                .iter()
+                                .find_map(|ip| self.host_creds.get(&ip.to_string()))
+                                .cloned()
+                                .unwrap_or_else(|| self.creds.clone())
+                        } else {
+                            self.creds.clone()
+                        };
+                        if self.selected.len() == 1 {
+                            self.test_ip = self
+                                .selected
+                                .iter()
+                                .next()
+                                .map(|ip| ip.to_string())
+                                .unwrap_or_default();
+                        }
+                        self.cred_apply_selected = false;
+                        self.reveal_cred_password = false;
+                        self.show_creds = true;
+                    }
+                    ui.label(
+                        RichText::new(format!("{}", self.identity))
+                            .small()
+                            .color(GREY),
+                    );
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui::icons::paint(
+                            ui,
+                            ui::icons::Icon::Activity,
+                            Color32::from_rgb(120, 198, 182),
+                            14.0,
+                        );
+                        ui.label(
+                            RichText::new("Event reports · 30s while open")
+                                .small()
+                                .color(Color32::from_rgb(120, 198, 182)),
+                        );
+                    });
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.filter)
+                            .desired_width(190.0)
+                            .hint_text("Search IP or hostname"),
+                    );
+                });
+            });
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("NETWORK TARGET").small().strong().color(GREY));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.subnet)
-                        .desired_width(280.0)
-                        .hint_text("192.168.1.0/24  |  10.0.0.5-40  |  192.168.1.7"),
+                        .desired_width(300.0)
+                        .hint_text("192.0.2.0/24  |  10.0.0.5-40"),
                 );
-                ui.checkbox(&mut self.probe_ports, "Deep scan")
-                    .on_hover_text("Also probes common TCP ports and NetBIOS names. On Windows, unresponsive targets get an active same-LAN ARP probe; cached ARP entries are shown as unconfirmed candidates.");
-                ui.add(egui::Slider::new(&mut self.threads, 10..=300).text("threads"));
-                if self.scanning {
-                    if ui.button("Stop").clicked() {
-                        self.scan_stop.store(true, Ordering::Relaxed);
-                        self.log("Stopping scan...");
-                    }
-                } else if ui.button(RichText::new("Scan").strong()).clicked() {
-                    self.scan_from_input();
-                }
-                if ui.add_enabled(!self.scanning, egui::Button::new("Rescan Offline")).clicked() {
-                    self.rescan_offline();
-                }
-                if ui.button("Add IPs...").clicked() {
-                    self.show_add = true;
-                }
                 if ui
                     .button("My networks")
-                    .on_hover_text("Fill in the subnet of every network adapter of this PC, then press Scan")
+                    .on_hover_text("Fill in the subnet of every active adapter")
                     .clicked()
                 {
                     let nets = ops::local_networks();
@@ -754,57 +1297,331 @@ impl App {
                         self.subnet = nets.join(" ");
                     }
                 }
-                ui.separator();
-                let selected_profiles = self.selected.iter()
-                    .filter(|ip| self.host_creds.contains_key(&ip.to_string()))
-                    .count();
-                let label = if selected_profiles > 0 {
-                    format!("Credentials: {} host profile(s)", selected_profiles)
-                } else if self.creds.is_set() {
-                    format!("Credentials: {}", self.creds.qualified())
-                } else {
-                    "Credentials: current Windows login".to_string()
-                };
-                if ui.button(label).clicked() {
-                    self.cred_edit = if selected_profiles == 1 {
-                        self.selected.iter().find_map(|ip| self.host_creds.get(&ip.to_string())).cloned().unwrap_or_else(|| self.creds.clone())
-                    } else {
-                        self.creds.clone()
-                    };
-                    self.cred_apply_selected = false;
-                    self.show_creds = true;
+                ui.checkbox(&mut self.probe_ports, "Deep scan")
+                    .on_hover_text("Also probes common TCP ports and NetBIOS names.");
+                ui.add(
+                    egui::Slider::new(&mut self.threads, 10..=300)
+                        .text("threads")
+                        .show_value(true),
+                );
+                if self.scanning {
+                    if ui.button("Stop scan").clicked() {
+                        self.scan_stop.store(true, Ordering::Relaxed);
+                        self.log("Stopping scan...");
+                    }
+                } else if ui::theme::primary_button(ui, "Scan network").clicked() {
+                    self.scan_from_input();
+                }
+                if ui
+                    .add_enabled(!self.scanning, egui::Button::new("Rescan offline"))
+                    .clicked()
+                {
+                    self.rescan_offline();
+                }
+                if ui.button("Add IPs").clicked() {
+                    self.show_add = true;
+                }
+                if ui.button("Export CSV").clicked() {
+                    self.export_csv();
                 }
             });
             let total = self.devices.len();
-            let online = self.devices.values().filter(|d| d.status == Status::Online).count();
-            let offline = self.devices.values().filter(|d| d.status == Status::Offline).count();
-            let arp_only = self.devices.values().filter(|d| d.detect == "ARP cache only (unconfirmed)").count();
+            let online = self
+                .devices
+                .values()
+                .filter(|d| d.status == Status::Online)
+                .count();
+            let offline = self
+                .devices
+                .values()
+                .filter(|d| d.status == Status::Offline)
+                .count();
             let rpc = self.devices.values().filter(|d| d.has_rpc()).count();
             let winrm = self.devices.values().filter(|d| d.has_winrm()).count();
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("Total {}", total)).strong());
-                ui.label(RichText::new(format!("Online {}", online)).color(GREEN).strong());
-                if arp_only > 0 {
-                    ui.label(RichText::new(format!("ARP only {} (unconfirmed)", arp_only)).color(ORANGE));
-                }
-                if self.sparse {
-                    ui.label(RichText::new(format!("Scanned {}", self.progress.1)).color(GREY));
-                } else {
-                    ui.label(RichText::new(format!("Offline {}", offline)).color(RED).strong());
-                }
-                ui.label(format!("RPC/SMB {}   WinRM {}   Last scan {}", rpc, winrm, self.last_scan));
-                ui.label(RichText::new(format!("Running as: {}", self.identity)).color(GREY));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{} endpoints", total)).strong());
+                ui.label(RichText::new(format!("● {} online", online)).color(GREEN));
+                ui.label(RichText::new(format!("● {} offline", offline)).color(GREY));
+                ui.label(
+                    RichText::new(format!("SMB/RPC {}  ·  WinRM {}", rpc, winrm))
+                        .small()
+                        .color(GREY),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("Last discovery  {}", self.last_scan))
+                            .small()
+                            .color(GREY),
+                    );
+                });
             });
             if let Some(warning) = &self.route_warning {
                 ui.colored_label(ORANGE, warning);
             }
-            ui.add_space(4.0);
+            ui.add_space(6.0);
         });
     }
 
     // ---------------- UI: action panel ----------------
 
     fn ui_left(&mut self, ctx: &egui::Context) {
+        if matches!(
+            self.tab,
+            Tab::All
+                | Tab::Online
+                | Tab::Offline
+                | Tab::LiveMonitor
+                | Tab::Monitoring
+                | Tab::Actions
+                | Tab::ActivityLog
+        ) {
+            egui::SidePanel::left("actions")
+                .resizable(false)
+                .exact_width(220.0)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.add_space(15.0);
+                        ui.label(RichText::new("FLEET").small().strong().color(GREY));
+                        ui.add_space(5.0);
+                        if ui::icons::navigation_button(
+                            ui,
+                            ui::icons::Icon::Network,
+                            "Network",
+                            matches!(self.tab, Tab::All | Tab::Online | Tab::Offline),
+                        )
+                        .clicked()
+                        {
+                            self.tab = Tab::All;
+                        }
+                        if ui::icons::navigation_button(
+                            ui,
+                            ui::icons::Icon::Monitor,
+                            "Live monitor",
+                            self.tab == Tab::LiveMonitor,
+                        )
+                        .clicked()
+                        {
+                            self.tab = Tab::LiveMonitor;
+                        }
+                        if ui::icons::navigation_button(
+                            ui,
+                            ui::icons::Icon::Report,
+                            "Crash reports",
+                            self.tab == Tab::Monitoring,
+                        )
+                        .clicked()
+                        {
+                            self.tab = Tab::Monitoring;
+                        }
+                        ui.add_space(12.0);
+                        ui.label(RichText::new("OPERATIONS").small().strong().color(GREY));
+                        ui.add_space(5.0);
+                        if ui::icons::navigation_button(
+                            ui,
+                            ui::icons::Icon::Actions,
+                            "Remote actions",
+                            self.tab == Tab::Actions,
+                        )
+                        .clicked()
+                        {
+                            self.tab = Tab::Actions;
+                        }
+                        if ui::icons::navigation_button(
+                            ui,
+                            ui::icons::Icon::Activity,
+                            "Activity log",
+                            self.tab == Tab::ActivityLog,
+                        )
+                        .clicked()
+                        {
+                            self.tab = Tab::ActivityLog;
+                            self.show_log = false;
+                        }
+                        if !matches!(
+                            self.tab,
+                            Tab::All
+                                | Tab::Online
+                                | Tab::Offline
+                                | Tab::LiveMonitor
+                                | Tab::Monitoring
+                                | Tab::Actions
+                                | Tab::ActivityLog
+                        ) {
+                            ui.separator();
+                            ui.label(RichText::new("TARGETS").small().strong().color(GREY));
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} online  /  {} total",
+                                    self.devices
+                                        .values()
+                                        .filter(|d| d.status == Status::Online)
+                                        .count(),
+                                    self.devices.len()
+                                ))
+                                .strong(),
+                            );
+                            ui.label(
+                                RichText::new(format!("{} selected", self.selected.len()))
+                                    .color(GREY),
+                            );
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Select online").clicked() {
+                                    self.selected = self
+                                        .devices
+                                        .values()
+                                        .filter(|d| d.status == Status::Online)
+                                        .map(|d| d.ip)
+                                        .collect();
+                                }
+                                if ui.small_button("Clear").clicked() {
+                                    self.selected.clear();
+                                }
+                            });
+                            ui.add_space(6.0);
+
+                            ui.label(
+                                RichText::new("REMOTE RESPONSE")
+                                    .small()
+                                    .strong()
+                                    .color(GREY),
+                            );
+                            let enabled = !self.selected.is_empty();
+                            if ui
+                                .add_enabled(enabled, egui::Button::new("Process manager"))
+                                .clicked()
+                            {
+                                self.show_proc = true;
+                            }
+                            if ui
+                                .add_enabled(
+                                    enabled,
+                                    egui::Button::new("Service controls (in app)"),
+                                )
+                                .clicked()
+                            {
+                                self.show_svc = true;
+                            }
+                            if ui
+                                .add_enabled(enabled, egui::Button::new("Open Services console"))
+                                .clicked()
+                            {
+                                let targets = self.winrm_targets();
+                                self.bulk("Services console", false, move |c, ip| {
+                                    let target = targets.get(ip).map(String::as_str).unwrap_or(ip);
+                                    ops::open_services_console(ip, target, c.is_set())
+                                });
+                            }
+                            if ui
+                                .add_enabled(
+                                    enabled,
+                                    egui::Button::new("Deploy / uninstall software"),
+                                )
+                                .clicked()
+                            {
+                                self.show_software = true;
+                            }
+                            if ui
+                                .add_enabled(enabled, egui::Button::new("Installed applications"))
+                                .clicked()
+                            {
+                                let targets = self.winrm_targets();
+                                self.bulk("Installed programs", true, move |creds, ip| {
+                                    ops::installed_programs(
+                                        creds,
+                                        ip,
+                                        targets.get(ip).map(String::as_str).unwrap_or(ip),
+                                    )
+                                });
+                            }
+                            if ui
+                                .add_enabled(enabled, egui::Button::new("Quick command"))
+                                .clicked()
+                            {
+                                self.show_command = true;
+                            }
+                            if ui
+                                .add_enabled(enabled, egui::Button::new("Remote PowerShell"))
+                                .clicked()
+                            {
+                                self.show_ps = true;
+                            }
+                            if ui
+                                .add_enabled(enabled, egui::Button::new("File manager"))
+                                .clicked()
+                            {
+                                let targets = self.winrm_targets();
+                                self.bulk("File Manager", false, move |creds, ip| {
+                                    ops::open_file_manager(
+                                        creds,
+                                        ip,
+                                        targets.get(ip).map(String::as_str).unwrap_or(ip),
+                                    )
+                                });
+                            }
+                            if ui
+                                .add_enabled(enabled, egui::Button::new("Diagnose endpoint"))
+                                .clicked()
+                            {
+                                let targets = self.winrm_targets();
+                                self.bulk("Diagnose host", true, move |creds, ip| {
+                                    ops::diagnose(
+                                        creds,
+                                        ip,
+                                        targets.get(ip).map(String::as_str).unwrap_or(ip),
+                                    )
+                                });
+                            }
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.label(
+                                RichText::new("EVENT COLLECTION")
+                                    .small()
+                                    .strong()
+                                    .color(GREY),
+                            );
+                            ui.label(
+                                RichText::new("On-demand Windows logs")
+                                    .small()
+                                    .color(Color32::from_rgb(120, 198, 182)),
+                            );
+                        } else {
+                            ui.add_space(18.0);
+                            ui.separator();
+                            egui::Frame::group(ui.style()).show(ui, |card| {
+                                card.horizontal(|card| {
+                                    ui::icons::paint(
+                                        card,
+                                        ui::icons::Icon::Activity,
+                                        Color32::from_rgb(120, 198, 182),
+                                        14.0,
+                                    );
+                                    card.label(
+                                        RichText::new("Event report history")
+                                            .small()
+                                            .strong()
+                                            .color(Color32::from_rgb(120, 198, 182)),
+                                    );
+                                });
+                                card.label(
+                                    RichText::new("Windows logs · locally saved")
+                                        .small()
+                                        .color(GREY),
+                                );
+                                card.label(
+                                    RichText::new(format!(
+                                        "{} endpoints discovered",
+                                        self.devices.len()
+                                    ))
+                                    .small()
+                                    .color(GREY),
+                                );
+                            });
+                        }
+                    });
+                });
+            return;
+        }
+
         egui::SidePanel::left("actions").resizable(false).exact_width(244.0).show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.add_space(6.0);
@@ -887,17 +1704,17 @@ impl App {
                 if action_button(ui, "Remote PowerShell", BLUE) {
                     self.show_ps = true;
                 }
-                if action_button(ui, "Services", BLUE) {
+                            if action_button(ui, "Service controls (in app)", BLUE) {
                     self.show_svc = true;
                 }
-                if action_button(ui, "Open Services Console", BLUE) {
+                            if action_button(ui, "Open Services console", BLUE) {
                     let targets = self.winrm_targets();
                     self.bulk("Services console", false, move |c, ip| {
                         let t = targets.get(ip).cloned().unwrap_or_else(|| ip.to_string());
                         ops::open_services_console(ip, &t, c.is_set())
                     });
                 }
-                if action_button(ui, "Event Log", BLUE) {
+                if action_button(ui, "Open Event Viewer", BLUE) {
                     // Opens the real Windows Event Viewer connected to each selected host,
                     // instead of this app's own wevtutil-based text panel.
                     let targets = self.winrm_targets();
@@ -997,6 +1814,14 @@ impl App {
     // ---------------- UI: log + status ----------------
 
     fn ui_bottom(&mut self, ctx: &egui::Context) {
+        if matches!(
+            self.tab,
+            Tab::LiveMonitor | Tab::Monitoring | Tab::Actions | Tab::ActivityLog
+        ) && !self.show_log
+            && self.minimized_windows.is_empty()
+        {
+            return;
+        }
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if self.scanning {
@@ -1018,11 +1843,11 @@ impl App {
                 ui.separator();
                 if !self.bulk_cancels.is_empty() {
                     if ui.small_button("Stop actions").clicked() {
-                        for stop in self.bulk_cancels.values() {
-                            stop.store(true, Ordering::Relaxed);
+                        for task in self.bulk_cancels.values() {
+                            task.stop.store(true, Ordering::Relaxed);
                         }
                         self.log(
-                            "Stopping queued work in all action queues; commands already running will finish.",
+                            "Stop requested for all running task queues. Hosts already in a Windows command are allowed to finish.",
                         );
                     }
                     ui.label(format!("{} action queue(s) running", self.bulk_cancels.len()));
@@ -1036,16 +1861,43 @@ impl App {
                 if ui.small_button(t).clicked() {
                     self.show_log = !self.show_log;
                 }
+                if !self.minimized_windows.is_empty() {
+                    ui.separator();
+                    let minimized: Vec<String> = self.minimized_windows.iter().cloned().collect();
+                    for key in minimized {
+                        let label = match key.as_str() {
+                            "credentials" => "Credentials",
+                            "quick" => "Quick Command",
+                            "software" => "Software Management",
+                            "message" => "Send Message",
+                            "power" => "Power action",
+                            "powershell" => "Remote PowerShell",
+                            "services" => "Services",
+                            "processes" => "Processes",
+                            "eventlog" => "Event Log",
+                            "addips" => "Add IPs",
+                            "results" => "Results",
+                            "device" => "Device details",
+                            _ => "Window",
+                        };
+                        if ui.small_button(format!("▢ {}", label)).clicked() {
+                            self.minimized_windows.remove(&key);
+                        }
+                    }
+                }
             });
         });
         if self.show_log {
             egui::TopBottomPanel::bottom("log")
                 .resizable(true)
-                .default_height(170.0)
-                .min_height(60.0)
+                .default_height(245.0)
+                .min_height(120.0)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Execution log").strong());
+                        if ui.small_button("Open full Activity Log").clicked() {
+                            self.tab = Tab::ActivityLog;
+                        }
                         if ui.small_button("Clear").clicked() {
                             self.log.clear();
                         }
@@ -1057,6 +1909,9 @@ impl App {
                     egui::ScrollArea::vertical()
                         .stick_to_bottom(true)
                         .auto_shrink([false, false])
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                        )
                         .show(ui, |ui| {
                             for l in &self.log {
                                 let color = if l.contains("[FAIL]") {
@@ -1079,19 +1934,1440 @@ impl App {
 
     // ---------------- UI: device table ----------------
 
+    fn tick_audit(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        {
+            let names = self.winrm_targets();
+            let selected = self.selected_ips();
+            let mut jobs = Vec::new();
+            for ip in selected {
+                if self.audit_in_flight.len() + jobs.len() >= 8 {
+                    break;
+                }
+                if self.audit_in_flight.contains(&ip)
+                    || self.audit_host_due.get(&ip).is_some_and(|due| now < *due)
+                {
+                    continue;
+                }
+                let Some(addr) = ip.parse::<Ipv4Addr>().ok() else {
+                    continue;
+                };
+                let Some(device) = self.devices.get(&u32::from(addr)) else {
+                    continue;
+                };
+                if device.status != Status::Online
+                    || !(device.open_ports.contains(&135) || device.open_ports.contains(&445))
+                {
+                    continue;
+                }
+                let host = names
+                    .get(&ip)
+                    .cloned()
+                    .or_else(|| device.hostname.clone())
+                    .unwrap_or_else(|| ip.clone());
+                jobs.push((ip, host));
+            }
+            let routes: Vec<Ipv4Addr> = jobs.iter().filter_map(|(ip, _)| ip.parse().ok()).collect();
+            if !self.check_route(&routes) {
+                ctx.request_repaint_after(Duration::from_secs(1));
+                return;
+            }
+            for (ip, host) in jobs {
+                self.audit_in_flight.insert(ip.clone());
+                self.audit_host_due
+                    .insert(ip.clone(), now + Duration::from_secs(30));
+                let creds = self.host_creds.get(&ip).unwrap_or(&self.creds).clone();
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    if let Ok(mut db) = open_monitor_db() {
+                        let _ = store::migrate(&db);
+                        for (source_index, source) in events::SOURCES.iter().enumerate() {
+                            let previous = store::cursor(&db, &host, source_index).ok().flatten();
+                            let mut cursor = previous;
+                            if let Some(old) = previous {
+                                if let Ok((rows, _, _)) =
+                                    fetch::fetch(&creds, &host, source, Some(old), 1)
+                                {
+                                    if rows.is_empty() {
+                                        if let Ok(Some(latest)) =
+                                            fetch::newest_id(&creds, &host, source)
+                                        {
+                                            if latest < old {
+                                                let _ =
+                                                    store::reset_cursor(&db, &host, source_index);
+                                                cursor = None;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            match fetch::fetch(&creds, &host, source, cursor, 30) {
+                                Ok((batch, max_id, limited)) => {
+                                    let inserted = store::insert(&mut db, &host, &batch);
+                                    match inserted {
+                                        Ok(count) => {
+                                            if let Some(id) = max_id {
+                                                let _ = store::save_cursor(
+                                                    &db,
+                                                    &host,
+                                                    source_index,
+                                                    id,
+                                                );
+                                            }
+                                            let health = store::Health {
+                                                host: host.clone(),
+                                                ip: ip.clone(),
+                                                source: source_index,
+                                                channel: source.channel.into(),
+                                                status: "OK".into(),
+                                                count,
+                                                last_success: chrono::Local::now().to_rfc3339(),
+                                                error: String::new(),
+                                                limited,
+                                            };
+                                            let _ = store::set_health(&db, &health);
+                                        }
+                                        Err(e) => {
+                                            let health = store::Health {
+                                                host: host.clone(),
+                                                ip: ip.clone(),
+                                                source: source_index,
+                                                channel: source.channel.into(),
+                                                status: "Database error".into(),
+                                                count: 0,
+                                                last_success: String::new(),
+                                                error: e.to_string(),
+                                                limited: false,
+                                            };
+                                            let _ = store::set_health(&db, &health);
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    let health = store::Health {
+                                        host: host.clone(),
+                                        ip: ip.clone(),
+                                        source: source_index,
+                                        channel: source.channel.into(),
+                                        status: e.to_string(),
+                                        count: 0,
+                                        last_success: String::new(),
+                                        error: e.to_string(),
+                                        limited: false,
+                                    };
+                                    let _ = store::set_health(&db, &health);
+                                }
+                            }
+                        }
+                    }
+                    let (rows, health) = read_audit_store();
+                    tx.send(Event::AuditCollected { ip, rows, health });
+                });
+            }
+        }
+        ctx.request_repaint_after(Duration::from_secs(1));
+    }
+
+    fn load_older_audit(&mut self) {
+        let names = self.winrm_targets();
+        let hosts = self.selected_ips();
+        let route_ips: Vec<Ipv4Addr> = hosts.iter().filter_map(|ip| ip.parse().ok()).collect();
+        if !self.check_route(&route_ips) {
+            return;
+        }
+        for ip in hosts {
+            if self.audit_in_flight.len() >= 8 {
+                break;
+            }
+            if self.audit_in_flight.contains(&ip) {
+                continue;
+            }
+            let Some(addr) = ip.parse::<Ipv4Addr>().ok() else {
+                continue;
+            };
+            let Some(device) = self.devices.get(&u32::from(addr)) else {
+                continue;
+            };
+            if device.status != Status::Online
+                || !(device.open_ports.contains(&135) || device.open_ports.contains(&445))
+            {
+                continue;
+            }
+            let host = names
+                .get(&ip)
+                .cloned()
+                .or_else(|| device.hostname.clone())
+                .unwrap_or_else(|| ip.clone());
+            let creds = self.host_creds.get(&ip).unwrap_or(&self.creds).clone();
+            let tx = self.tx.clone();
+            self.audit_in_flight.insert(ip.clone());
+            std::thread::spawn(move || {
+                if let Ok(mut db) = open_monitor_db() {
+                    let _ = store::migrate(&db);
+                    for source in events::SOURCES {
+                        if let Ok(Some(before)) = store::oldest_for_source(&db, &host, source) {
+                            if let Ok(batch) = fetch::fetch_older(&creds, &host, source, before) {
+                                let _ = store::insert(&mut db, &host, &batch);
+                            }
+                        }
+                    }
+                }
+                let (rows, health) = read_audit_store();
+                tx.send(Event::AuditCollected { ip, rows, health });
+            });
+        }
+    }
+
+    fn ui_endpoint_monitoring(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        self.tick_audit(ctx);
+        ui.label(
+            RichText::new("ENDPOINT MONITORING")
+                .small()
+                .strong()
+                .color(TEAL),
+        );
+        ui.heading("Audit timeline");
+        ui.label(RichText::new("Read-only Windows event collection. Each row is a saved event; collection failures are shown separately from an empty result.").color(GREY));
+        self.ui_endpoint_picker(ui, "audit-targets");
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Select all manageable").clicked() {
+                self.selected = self
+                    .devices
+                    .values()
+                    .filter(|d| {
+                        d.status == Status::Online
+                            && (d.open_ports.contains(&135) || d.open_ports.contains(&445))
+                    })
+                    .map(|d| d.ip)
+                    .collect();
+            }
+            ui.label(format!(
+                "{} selected · up to 8 hosts collected concurrently",
+                self.selected.len()
+            ));
+        });
+        let chosen: HashSet<String> = self.selected_ips().into_iter().collect();
+        let selected_rows: Vec<store::StoredEvent> = self
+            .audit_rows
+            .iter()
+            .filter(|e| {
+                chosen.contains(&e.host)
+                    || chosen.contains(
+                        &self
+                            .audit_health
+                            .iter()
+                            .find(|h| h.host == e.host)
+                            .map(|h| h.ip.clone())
+                            .unwrap_or_default(),
+                    )
+            })
+            .cloned()
+            .collect();
+        let count = |cat: &str| selected_rows.iter().filter(|e| e.category == cat).count();
+        ui.horizontal(|ui| {
+            for (label, cat, n, color) in [
+                ("Logins", "Login", count("Login"), GREEN),
+                ("Failed logons", "Failed logon", count("Failed logon"), RED),
+                (
+                    "Crashes / hangs",
+                    "Crash/Hang",
+                    count("Crash") + count("Hang"),
+                    ORANGE,
+                ),
+                (
+                    "Restarts / bluescreens",
+                    "Restart/Bugcheck",
+                    count("Restart") + count("Bugcheck"),
+                    ORANGE,
+                ),
+                (
+                    "Sharing / USB",
+                    "Sharing/USB",
+                    count("Sharing") + count("USB"),
+                    TEAL,
+                ),
+            ] {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(format!("{label}  {n}")).color(color))
+                            .selected(self.audit_category == cat),
+                    )
+                    .clicked()
+                {
+                    self.audit_category = if self.audit_category == cat {
+                        "All".into()
+                    } else {
+                        cat.into()
+                    };
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for tab in [
+                "Timeline",
+                "Sessions",
+                "Failed logons",
+                "App crashes",
+                "System",
+                "Sharing + USB",
+                "Collection health",
+            ] {
+                ui.selectable_value(&mut self.audit_view, tab.into(), tab);
+            }
+            ui.separator();
+            ui.add(
+                egui::TextEdit::singleline(&mut self.audit_filter)
+                    .hint_text("Filter host, user, app, event, IP"),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.audit_user_filter)
+                    .desired_width(100.0)
+                    .hint_text("User"),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.audit_app_filter)
+                    .desired_width(100.0)
+                    .hint_text("Application"),
+            );
+            egui::ComboBox::from_id_salt("audit-range")
+                .selected_text(&self.audit_time_range)
+                .show_ui(ui, |ui| {
+                    for x in ["24 hours", "7 days", "30 days", "All saved"] {
+                        ui.selectable_value(&mut self.audit_time_range, x.into(), x);
+                    }
+                });
+            if ui.button("Export CSV").clicked() {
+                self.export_audit_csv();
+            }
+            if ui.button("Load older").clicked() {
+                self.load_older_audit();
+            }
+        });
+        ui.separator();
+        if self.audit_view == "Collection health" {
+            let rows = self.audit_health.clone();
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::Grid::new("audit-health").striped(true).show(ui, |ui| {
+                    for h in ["Endpoint", "Source", "Channel", "State", "New events", "Last success", "Details"] { ui.strong(h); } ui.end_row();
+                    for h in rows { ui.label(format!("{} · {}", h.host, h.ip)); ui.label(h.source.to_string()); ui.label(h.channel); ui.colored_label(if h.status == "OK" { GREEN } else { ORANGE }, &h.status); ui.label(h.count.to_string()); ui.label(local_event_time(&h.last_success)); ui.label(if h.limited { format!("{} · collection limit reached; older events may be missing", h.error) } else { h.error }); ui.end_row(); }
+                });
+                if self.audit_health.is_empty() { ui.weak("No collection attempts yet. Select online endpoints and leave this page open for a poll."); }
+            });
+        } else {
+            let filter = self.audit_filter.to_lowercase();
+            let range = self.audit_time_range.clone();
+            let user_filter = self.audit_user_filter.to_lowercase();
+            let app_filter = self.audit_app_filter.to_lowercase();
+            let now = chrono::Utc::now();
+            let mut rows: Vec<store::StoredEvent> = selected_rows
+                .iter()
+                .filter(|e| {
+                    let category_ok = self.audit_category == "All"
+                        || e.category == self.audit_category
+                        || (self.audit_category == "Restart/Bugcheck"
+                            && ["Restart", "Bugcheck"].contains(&e.category.as_str()))
+                        || (self.audit_category == "Crash/Hang"
+                            && ["Crash", "Hang", "Error report"].contains(&e.category.as_str()))
+                        || (self.audit_category == "Sharing/USB"
+                            && ["Sharing", "USB"].contains(&e.category.as_str()));
+                    let view_ok = match self.audit_view.as_str() {
+                        "Failed logons" => e.category == "Failed logon",
+                        "App crashes" => {
+                            e.category == "Crash"
+                                || e.category == "Hang"
+                                || e.category == "Error report"
+                        }
+                        "System" => [
+                            "Restart", "Bugcheck", "Disk", "Service", "Install", "Account",
+                            "Security",
+                        ]
+                        .contains(&e.category.as_str()),
+                        "Sharing + USB" => e.category == "Sharing" || e.category == "USB",
+                        "Sessions" => {
+                            ["Login", "Logout", "Lock", "Session"].contains(&e.category.as_str())
+                        }
+                        _ => true,
+                    };
+                    let text_ok = filter.is_empty()
+                        || format!(
+                            "{} {} {} {} {} {}",
+                            e.host, e.user, e.app, e.title, e.detail, e.event_id
+                        )
+                        .to_lowercase()
+                        .contains(&filter);
+                    let user_ok =
+                        user_filter.is_empty() || e.user.to_lowercase().contains(&user_filter);
+                    let app_ok =
+                        app_filter.is_empty() || e.app.to_lowercase().contains(&app_filter);
+                    let time_ok = chrono::DateTime::parse_from_rfc3339(&e.time_utc)
+                        .map(|t| match range.as_str() {
+                            "24 hours" => {
+                                now.signed_duration_since(t.with_timezone(&chrono::Utc))
+                                    .num_hours()
+                                    <= 24
+                            }
+                            "7 days" => {
+                                now.signed_duration_since(t.with_timezone(&chrono::Utc))
+                                    .num_days()
+                                    <= 7
+                            }
+                            "30 days" => {
+                                now.signed_duration_since(t.with_timezone(&chrono::Utc))
+                                    .num_days()
+                                    <= 30
+                            }
+                            _ => true,
+                        })
+                        .unwrap_or(true);
+                    category_ok && view_ok && text_ok && user_ok && app_ok && time_ok
+                })
+                .cloned()
+                .collect();
+            rows.sort_by(|a, b| b.time_utc.cmp(&a.time_utc));
+            if self.audit_view == "Failed logons" {
+                let mut grouped: BTreeMap<(String, String, String), Vec<&store::StoredEvent>> =
+                    BTreeMap::new();
+                for event in rows.iter().filter(|e| e.category == "Failed logon") {
+                    grouped
+                        .entry((event.host.clone(), event.user.clone(), event.title.clone()))
+                        .or_default()
+                        .push(event);
+                }
+                ui.label("Repeated failures are grouped by endpoint, account, and Windows reason; select any row below for the raw record.");
+                egui::Grid::new("failed-logon-summary")
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for h in [
+                            "Endpoint",
+                            "Account",
+                            "Reason",
+                            "Attempts",
+                            "First seen",
+                            "Last seen",
+                        ] {
+                            ui.strong(h);
+                        }
+                        ui.end_row();
+                        for ((host, user, reason), events) in grouped {
+                            let first = events
+                                .iter()
+                                .map(|e| e.time_utc.as_str())
+                                .min()
+                                .unwrap_or("");
+                            let last = events
+                                .iter()
+                                .map(|e| e.time_utc.as_str())
+                                .max()
+                                .unwrap_or("");
+                            ui.label(host);
+                            ui.label(if user.is_empty() {
+                                "Not available"
+                            } else {
+                                &user
+                            });
+                            ui.label(reason);
+                            ui.label(events.len().to_string());
+                            ui.label(local_event_time(first));
+                            ui.label(local_event_time(last));
+                            ui.end_row();
+                        }
+                    });
+                ui.separator();
+            }
+            if self.audit_view == "Sessions" {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    egui::Grid::new("audit-session-rows").striped(true).show(ui, |ui| {
+                        for h in ["User", "Endpoint", "Logon type", "Sign in", "Sign out", "Duration", "State"] { ui.strong(h); } ui.end_row();
+                        let mut paired = HashSet::new();
+                        for login in rows.iter().filter(|e| e.category == "Login") {
+                            let id = if login.linked_logon_id.is_empty() { &login.logon_id } else { &login.linked_logon_id };
+                            if !paired.insert((login.host.clone(), id.clone(), login.time_utc.clone())) { continue; }
+                            let logout = self.audit_rows.iter().find(|e| e.host == login.host && e.category == "Logout" && (e.logon_id == *id || e.linked_logon_id == *id || e.logon_id == login.logon_id));
+                            let boot = self.audit_rows.iter().filter(|e| e.host == login.host && e.category == "Restart" && e.time_utc > login.time_utc).min_by(|a,b| a.time_utc.cmp(&b.time_utc));
+                            let end_event = match (logout, boot) { (Some(a), Some(b)) => if a.time_utc < b.time_utc { Some((a, "Closed")) } else { Some((b, "Ended at reboot")) }, (Some(a), None) => Some((a, "Closed")), (None, Some(b)) => Some((b, "Ended at reboot")), _ => None };
+                            let end = end_event.map(|(e, _)| local_event_time(&e.time_utc)).unwrap_or_else(|| "—".into());
+                            let duration = end_event.and_then(|(e, _)| { let a = chrono::DateTime::parse_from_rfc3339(&login.time_utc).ok()?; let b = chrono::DateTime::parse_from_rfc3339(&e.time_utc).ok()?; Some(format!("{} min", b.signed_duration_since(a).num_minutes().max(0))) }).unwrap_or_else(|| "—".into());
+                            let state = end_event.map(|(_, s)| s).unwrap_or("Open or unknown");
+                            ui.label(if login.user.is_empty() { "Not available" } else { &login.user }); ui.label(&login.host); ui.label(events::logon_type(&login.logon_type)); ui.label(local_event_time(&login.time_utc)); ui.label(end); ui.label(duration); ui.label(state); ui.end_row();
+                        }
+                    });
+                    ui.weak("Sessions are paired by Windows logon ID where both events were collected. Missing sign-out records can mean the event was not audited or the log was cleared.");
+                });
+                return;
+            }
+            ui.columns(2, |cols| {
+                egui::ScrollArea::vertical().id_salt("audit-list").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible).show(&mut cols[0], |ui| {
+                    egui::Grid::new("audit-events").striped(true).min_col_width(38.0).spacing([5.0, 5.0]).show(ui, |ui| {
+                        for (h, width) in [("Time", 82.0), ("Endpoint", 112.0), ("Type", 92.0), ("User / app", 128.0), ("Event details", 170.0)] { ui.add_sized([width, 20.0], egui::Label::new(RichText::new(h).strong())); } ui.end_row();
+                        for e in rows.iter().take(2000) {
+                            let key = (e.host.clone(), e.channel.clone(), e.record_id, e.time_utc.clone());
+                            let selected = self.audit_selected_key.as_ref() == Some(&key);
+                            let time = chrono::DateTime::parse_from_rfc3339(&e.time_utc).map(|t| t.with_timezone(&chrono::Local).format("%H:%M:%S").to_string()).unwrap_or_else(|_| "Time unavailable".into());
+                            if ui.add_sized([82.0, 20.0], egui::Button::new(time).selected(selected)).clicked() { self.audit_selected_key = Some(key); }
+                            ui.add_sized([112.0, 20.0], egui::Label::new(compact_event_cell(&e.host, 16)));
+                            ui.add_sized([92.0, 20.0], egui::Label::new(RichText::new(format!("{} · {}", compact_event_cell(&e.category, 10), e.event_id)).color(if e.severity >= 2 { ORANGE } else { GREY })));
+                            let user_app = if !e.user.is_empty() { &e.user } else if !e.app.is_empty() { &e.app } else { "Not available" };
+                            ui.add_sized([128.0, 20.0], egui::Label::new(compact_event_cell(user_app, 19)));
+                            ui.add_sized([170.0, 32.0], egui::Label::new(compact_event_cell(&format!("{} {}", e.title, e.detail), 46)).wrap());
+                            ui.end_row();
+                        }
+                    });
+                    if rows.is_empty() { ui.weak("No saved events match these filters. Check Collection health: unavailable logs are not the same as zero events."); }
+                });
+                let chosen_event = rows.iter().find(|e| self.audit_selected_key.as_ref().is_some_and(|k| k.0 == e.host && k.1 == e.channel && k.2 == e.record_id && k.3 == e.time_utc)).cloned();
+                egui::ScrollArea::vertical().id_salt("audit-details").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible).show(&mut cols[1], |ui| {
+                    ui.heading("Event details");
+                    if let Some(e) = chosen_event {
+                        ui.strong(format!("{} · Event {}", e.title, e.event_id));
+                        ui.label(format!("{} · {} · {}", e.host, e.channel, local_event_time(&e.time_utc)));
+                        ui.label(format!("Provider: {}", e.provider));
+                        if !e.user.is_empty() { ui.label(format!("User: {}", e.user)); }
+                        if !e.app.is_empty() { ui.label(format!("Application: {}", e.app)); }
+                        ui.label(format!("Record ID: {}", e.record_id));
+                        ui.add(egui::Label::new(&e.detail).wrap());
+                        ui.collapsing("Raw event XML", |ui| { ui.add(egui::TextEdit::multiline(&mut e.raw_xml.as_str()).desired_rows(18).code_editor()); if ui.button("Copy raw XML").clicked() { ui.output_mut(|o| o.copied_text = e.raw_xml.clone()); } });
+                    } else { ui.weak("Select an event to inspect the full record."); }
+                    ui.separator(); ui.heading("Collection setup help");
+                    ui.add(egui::Label::new("These commands are shown for an administrator to review and apply through approved policy. LAN Admin Central only copies them; it never changes target firewall or audit policy.").wrap());
+                    for (caption, command) in [("Copy Remote Event Log firewall rule", "netsh advfirewall firewall set rule group=\"Remote Event Log Management\" new enable=yes"), ("Copy audit policy examples", "auditpol /set /subcategory:\"Logon\" /success:enable /failure:enable\r\nauditpol /set /subcategory:\"Logoff\" /success:enable\r\nauditpol /set /subcategory:\"Other Logon/Logoff Events\" /success:enable /failure:enable\r\nauditpol /set /subcategory:\"User Account Management\" /success:enable /failure:enable\r\nauditpol /set /subcategory:\"Plug and Play Events\" /success:enable\r\nauditpol /set /subcategory:\"File Share\" /success:enable /failure:enable\r\nauditpol /set /subcategory:\"Removable Storage\" /success:enable /failure:enable") ] { if ui.add_sized([ui.available_width(), 30.0], egui::Button::new(caption).wrap()).clicked() { ui.output_mut(|o| o.copied_text = command.into()); } }
+                    ui.add(egui::Label::new("Limits: events cannot recover records written before auditing was enabled or after a log was overwritten. Windows event logs do not provide copied-byte counts or visited websites. USB, file access, and lock/unlock events require matching audit policy and can generate substantial volume.").wrap());
+                    ui.add(egui::Label::new("A domain password failure or lockout may exist only on a domain controller (for example 4771/4776/4740). This page queries endpoint logs only; controller collection needs an explicitly configured controller target.").wrap());
+                });
+            });
+        }
+        if self.audit_health.iter().any(|h| h.limited) {
+            ui.colored_label(ORANGE, "At least one source hit its per-poll event limit; use Load older to page through saved history.");
+        }
+        ctx.request_repaint_after(Duration::from_secs(2));
+    }
+
+    fn export_audit_csv(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name("endpoint-events.csv")
+            .add_filter("CSV", &["csv"])
+            .save_file()
+        else {
+            return;
+        };
+        let mut out = String::from(
+            "host,channel,record_id,time_utc,event_id,category,severity,title,user,app,detail\r\n",
+        );
+        for e in &self.audit_rows {
+            let fields = [
+                &e.host,
+                &e.channel,
+                &e.record_id.to_string(),
+                &e.time_utc,
+                &e.event_id.to_string(),
+                &e.category,
+                &e.severity.to_string(),
+                &e.title,
+                &e.user,
+                &e.app,
+                &e.detail,
+            ];
+            out.push_str(
+                &fields
+                    .iter()
+                    .map(|v| csv_cell(v))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+            out.push_str("\r\n");
+        }
+        if let Err(err) = std::fs::write(path, out) {
+            self.log(format!("CSV export failed: {err}"));
+        }
+    }
+
+    fn ui_action_center(&mut self, ui: &mut egui::Ui) {
+        let enabled = !self.selected.is_empty();
+        let mut selected_labels: Vec<String> = self
+            .devices
+            .values()
+            .filter(|device| self.selected.contains(&device.ip))
+            .map(|device| {
+                format!(
+                    "{} ({})",
+                    device.hostname.as_deref().unwrap_or("Name unavailable"),
+                    device.ip
+                )
+            })
+            .collect();
+        selected_labels.sort();
+        let target_summary = if selected_labels.is_empty() {
+            "Choose one or more endpoints above before starting an action.".to_string()
+        } else {
+            let shown = selected_labels
+                .iter()
+                .take(6)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" · ");
+            if selected_labels.len() > 6 {
+                format!("{} · +{} more", shown, selected_labels.len() - 6)
+            } else {
+                shown
+            }
+        };
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.add_space(10.0);
+            ui.label(RichText::new("OPERATIONS  /  REMOTE ACTIONS").small().strong().color(TEAL));
+            ui.heading(RichText::new("Remote action center").size(25.0).strong());
+            ui.label(RichText::new(format!("Run approved management tasks on selected endpoints. {} host(s) selected.", self.selected.len())).color(GREY));
+            self.ui_endpoint_picker(ui, "action-center-targets");
+            ui::theme::card(ui, |card| {
+                card.label(RichText::new("Actions will target").small().strong().color(GREY));
+                card.label(&target_summary);
+            });
+            ui.add_space(10.0);
+            ui.columns(2, |columns| {
+                egui::Frame::group(columns[0].style()).show(&mut columns[0], |card| {
+                    card.label(RichText::new("Power and sessions").strong().size(17.0));
+                    card.label(RichText::new("User-facing actions can interrupt a session. Confirmations are shown before execution.").small().color(GREY));
+                    card.add_space(8.0);
+                    card.horizontal_wrapped(|card| {
+                        if card.add_enabled(enabled, egui::Button::new("Send message")).clicked() { self.show_msg = true; }
+                        if card.add_enabled(enabled, egui::Button::new("Restart")).clicked() { self.power_kind = Some(true); }
+                        if card.add_enabled(enabled, egui::Button::new("Shutdown")).clicked() { self.power_kind = Some(false); }
+                        if card.add_enabled(enabled, egui::Button::new("Abort pending power job")).clicked() {
+                            let targets = self.winrm_targets();
+                            self.bulk("Abort pending job", false, move |c, ip| ops::abort(c, ip, targets.get(ip).map(String::as_str).unwrap_or(ip)));
+                        }
+                        if card.add_enabled(enabled, egui::Button::new("Lock screen")).clicked() {
+                            let targets = self.winrm_targets();
+                            self.bulk("Lock screen", false, move |c, ip| ops::lock_screen(c, ip, targets.get(ip).map(String::as_str).unwrap_or(ip)));
+                        }
+                        if card.add_enabled(enabled, egui::Button::new("Disconnect session")).clicked() {
+                            let targets = self.winrm_targets();
+                            self.bulk("Disconnect session", false, move |c, ip| ops::disconnect(c, ip, targets.get(ip).map(String::as_str).unwrap_or(ip)));
+                        }
+                        if card.add_enabled(enabled, egui::Button::new("Sign out user")).clicked() {
+                            let ips = self.selected_ips(); let targets = self.winrm_targets();
+                            self.ask(format!("Sign out the active user on {} PC(s)? Unsaved work will be lost.", ips.len()), move |app| {
+                                app.bulk_on(ips, "Sign out", false, move |c, ip| ops::sign_out(c, ip, targets.get(ip).map(String::as_str).unwrap_or(ip)));
+                            });
+                        }
+                        if card.add_enabled(enabled, egui::Button::new("Show logged-in users")).clicked() {
+                            let targets = self.winrm_targets();
+                            self.bulk("Logged-in users", true, move |c, ip| ops::query_users(c, ip, targets.get(ip).map(String::as_str).unwrap_or(ip)));
+                        }
+                    });
+                });
+                egui::Frame::group(columns[1].style()).show(&mut columns[1], |card| {
+                    card.label(RichText::new("Inspect and control").strong().size(17.0));
+                    card.label(RichText::new("Process and service snapshots are on-demand; refresh to check current state.").small().color(GREY));
+                    card.add_space(8.0);
+                    card.horizontal_wrapped(|card| {
+                        if card.add_enabled(enabled, egui::Button::new("Process manager")).clicked() { self.show_proc = true; }
+                        if card.add_enabled(enabled, egui::Button::new("Service controls (in app)")).clicked() { self.show_svc = true; }
+                        if card.add_enabled(enabled, egui::Button::new("Open Services console")).clicked() {
+                            let targets = self.winrm_targets();
+                            self.bulk("Services console", false, move |c, ip| ops::open_services_console(ip, targets.get(ip).map(String::as_str).unwrap_or(ip), c.is_set()));
+                        }
+                        if card.add_enabled(enabled, egui::Button::new("System details")).clicked() {
+                            let targets = self.winrm_targets();
+                            self.bulk("System details", true, move |c, ip| ops::system_details(c, ip, targets.get(ip).map(String::as_str).unwrap_or(ip)));
+                        }
+                        if card.add_enabled(enabled, egui::Button::new("Remote PowerShell")).clicked() { self.show_ps = true; }
+                        if card.add_enabled(enabled, egui::Button::new("Event log query")).clicked() { self.show_evtlog = true; }
+                        if card.add_enabled(enabled, egui::Button::new("Open Event Viewer")).clicked() {
+                            let targets = self.winrm_targets();
+                            self.bulk("Event Log", false, move |c, ip| ops::open_event_viewer(ip, targets.get(ip).map(String::as_str).unwrap_or(ip), c.is_set()));
+                        }
+                        if card.add_enabled(enabled, egui::Button::new("Computer Management")).clicked() {
+                            let targets = self.winrm_targets();
+                            self.bulk("Computer Management", false, move |c, ip| ops::open_computer_management(ip, targets.get(ip).map(String::as_str).unwrap_or(ip), c.is_set()));
+                        }
+                        if card.add_enabled(enabled, egui::Button::new("File manager")).clicked() {
+                            let targets = self.winrm_targets();
+                            self.bulk("File Manager", false, move |c, ip| ops::open_file_manager(c, ip, targets.get(ip).map(String::as_str).unwrap_or(ip)));
+                        }
+                        if card.add_enabled(enabled, egui::Button::new("Diagnose host")).clicked() {
+                            let targets = self.winrm_targets();
+                            self.bulk("Diagnose", true, move |c, ip| ops::diagnose(c, ip, targets.get(ip).map(String::as_str).unwrap_or(ip)));
+                        }
+                    });
+                });
+            });
+            ui.add_space(8.0);
+            ui::theme::card(ui, |card| {
+                card.label(RichText::new("Apps and commands").strong().size(17.0));
+                card.label(RichText::new("Open or close an app, open a URL or search, request fullscreen/autoplay, open text, or run a quick command in the selected user session.").small().color(GREY));
+                card.add_space(6.0);
+                if card.add_enabled(enabled, egui::Button::new("Open Apps & Quick Command").fill(TEAL)).clicked() { self.show_command = true; }
+            });
+            ui.add_space(8.0);
+            ui::theme::card(ui, |card| {
+                card.label(RichText::new("Software management").strong().size(17.0));
+                card.label(RichText::new("Scan selected endpoints, review every installed application, and install or uninstall supported MSI software.").small().color(GREY));
+                card.add_space(6.0);
+                if card.add_enabled(enabled, egui::Button::new("Open software manager").fill(TEAL)).clicked() {
+                    self.show_software = true;
+                }
+            });
+            ui.add_space(8.0);
+            ui.columns(1, |columns| {
+                egui::Frame::group(columns[0].style()).show(&mut columns[0], |card| {
+                    card.label(RichText::new("Network utilities").strong().size(17.0));
+                    card.label(RichText::new("Utilities that do not require a remote Windows account still need network reachability.").small().color(GREY));
+                    card.add_space(7.0);
+                    card.horizontal_wrapped(|card| {
+                        if card.add_enabled(enabled, egui::Button::new("Wake-on-LAN")).clicked() {
+                            let macs: HashMap<String, String> = self.devices.values().filter(|d| self.selected.contains(&d.ip)).filter_map(|d| d.mac.clone().map(|m| (d.ip.to_string(), m))).collect();
+                            self.bulk("Wake-on-LAN", false, move |_c, ip| match macs.get(ip) { Some(m) => ops::send_wol(m, ip), None => ActionResult::new(ip, "wake-on-lan", false, "No MAC known for this host - scan it first") });
+                        }
+                        if card.add_enabled(enabled, egui::Button::new("NetBIOS info")).clicked() { self.bulk("NetBIOS info", false, |_c, ip| ops::netbios(ip)); }
+                        if card.button("Lock this PC").clicked() { let r = ops::lock_local(); self.handle_result(r); }
+                        if card.add_enabled(enabled, egui::Button::new("Add to TrustedHosts")).clicked() {
+                            let hosts = self.selected_ips(); let tx = self.tx.clone(); self.log("Updating this PC's WinRM TrustedHosts (needs Administrator)...");
+                            std::thread::spawn(move || { let r = ops::add_trusted_hosts(&hosts); tx.send(Event::Result(r)); });
+                        }
+                        if card.button("Export inventory CSV").clicked() { self.export_csv(); }
+                    });
+                });
+            });
+            ui.add_space(8.0);
+            ui.label(RichText::new("Remote operations use the configured account and Windows management services on each target. A successful network scan does not grant remote permissions.").small().color(GREY));
+        });
+    }
+
+    fn ui_live_monitor(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let selected_ips = self.selected_ips();
+        let selected_set: HashSet<String> = selected_ips.iter().cloned().collect();
+        let manageable: Vec<String> = self
+            .devices
+            .values()
+            .filter(|d| {
+                selected_set.contains(&d.ip.to_string())
+                    && d.status == Status::Online
+                    && (d.open_ports.contains(&135) || d.open_ports.contains(&445))
+            })
+            .map(|d| d.ip.to_string())
+            .collect();
+        let mut retry = false;
+        let mut end_choice: Option<(String, String)> = None;
+        if self.live_detail.is_none() {
+            let names = self.winrm_targets();
+            let reporting: Vec<collect::Metrics> = manageable
+                .iter()
+                .filter_map(|ip| self.live.hosts.get(ip)?.last.clone())
+                .collect();
+            let reporting_count = reporting.len();
+            let average = |values: Vec<f32>| {
+                if values.is_empty() {
+                    "no data".into()
+                } else {
+                    format!("{:.1}%", values.iter().sum::<f32>() / values.len() as f32)
+                }
+            };
+            let avg_cpu = average(reporting.iter().filter_map(|m| m.cpu).collect());
+            let avg_ram = average(reporting.iter().filter_map(|m| m.mem_percent()).collect());
+            ui.label(RichText::new("LIVE MONITOR").small().strong().color(TEAL));
+            ui.heading(RichText::new("Endpoint activity").size(24.0).strong());
+            ui.label(RichText::new("Read-only WMI/CIM snapshots every 5 seconds. Existing values stay visible and are marked stale when a later collection fails.").color(GREY));
+            self.ui_endpoint_picker(ui, "live-monitor-targets");
+            ui.horizontal(|ui| {
+                if ui.button("Select all manageable").clicked() {
+                    self.selected = self
+                        .devices
+                        .values()
+                        .filter(|d| {
+                            d.status == Status::Online
+                                && (d.open_ports.contains(&135) || d.open_ports.contains(&445))
+                        })
+                        .map(|d| d.ip)
+                        .collect();
+                }
+                if ui
+                    .add_enabled(
+                        !manageable.is_empty(),
+                        egui::Button::new("↻ Retry selected").fill(TEAL),
+                    )
+                    .clicked()
+                {
+                    self.live.refresh_now(&manageable);
+                    retry = true;
+                }
+                ui.label(format!(
+                    "{} selected · {} manageable",
+                    selected_ips.len(),
+                    manageable.len()
+                ));
+            });
+            ui.columns(4, |c| {
+                ui::theme::stat_card(
+                    &mut c[0],
+                    "REPORTING",
+                    &reporting_count.to_string(),
+                    "Last good metrics available",
+                    GREEN,
+                );
+                ui::theme::stat_card(
+                    &mut c[1],
+                    "FAILING",
+                    &manageable
+                        .iter()
+                        .filter(|ip| self.live.hosts.get(*ip).is_some_and(|h| h.error.is_some()))
+                        .count()
+                        .to_string(),
+                    "Query failed or stale",
+                    ORANGE,
+                );
+                ui::theme::stat_card(
+                    &mut c[2],
+                    "AVERAGE CPU",
+                    &avg_cpu,
+                    "Reporting endpoints",
+                    TEAL,
+                );
+                ui::theme::stat_card(
+                    &mut c[3],
+                    "AVERAGE RAM",
+                    &avg_ram,
+                    "Reporting endpoints",
+                    TEAL,
+                );
+            });
+            ui.add_space(8.0);
+            let per_row = (ui.available_width() / 270.0).floor().max(1.0) as usize;
+            let selected_rows: Vec<String> = selected_ips.clone();
+            for chunk in selected_rows.chunks(per_row) {
+                ui.horizontal_top(|ui| {
+                    for ip in chunk {
+                        let Some(device) = ip
+                            .parse::<Ipv4Addr>()
+                            .ok()
+                            .and_then(|a| self.devices.get(&u32::from(a)))
+                        else {
+                            continue;
+                        };
+                        let name = names
+                            .get(ip)
+                            .map(String::as_str)
+                            .or(device.hostname.as_deref())
+                            .unwrap_or("Name unavailable");
+                        let can = device.status == Status::Online
+                            && (device.open_ports.contains(&135)
+                                || device.open_ports.contains(&445));
+                        if live_ui::host_card(ui, name, ip, can, self.live.hosts.get(ip)) {
+                            self.live_detail = Some(ip.clone());
+                        }
+                    }
+                });
+            }
+            if selected_ips.is_empty() {
+                ui::theme::card(ui, |p| {
+                    p.heading("Choose endpoints");
+                    p.label("Select one or more endpoints in Network, then return here. Only online hosts with TCP 135 or 445 are queried.");
+                });
+            }
+            let active: Vec<String> = manageable.clone();
+            if retry {
+                self.live.refresh_now(&active);
+            }
+            self.tick_live(ctx, &active);
+        } else {
+            let ip = self.live_detail.clone().unwrap_or_default();
+            let (last, history, host_error) = self
+                .live
+                .hosts
+                .get(&ip)
+                .map(|h| (h.last.clone(), h.history.clone(), h.error.clone()))
+                .unwrap_or_default();
+            ui.horizontal(|ui| {
+                if ui.button("← Back to fleet").clicked() {
+                    self.live_detail = None;
+                }
+                ui.heading(
+                    self.devices
+                        .values()
+                        .find(|d| d.ip.to_string() == ip)
+                        .and_then(|d| d.hostname.as_deref())
+                        .unwrap_or(&ip),
+                );
+                ui.weak(&ip);
+                if ui.button("Retry now").clicked() {
+                    self.live.refresh_now(std::slice::from_ref(&ip));
+                }
+            });
+            ui.horizontal(|ui| {
+                for tab in ["Overview", "Disk", "Network", "Processes"] {
+                    ui.selectable_value(&mut self.live_detail_tab, tab.to_string(), tab);
+                }
+            });
+            ui.separator();
+            if let Some(data) = last.as_ref() {
+                if !data.errors.is_empty() {
+                    ui.colored_label(
+                        ORANGE,
+                        format!("Partial metrics: {}", data.errors.join(" · ")),
+                    );
+                }
+                match self.live_detail_tab.as_str() {
+                    "Overview" => {
+                        ui.columns(2, |c| {
+                            ui::theme::card(&mut c[0], |p| {
+                                p.heading("CPU history");
+                                let v: Vec<Option<f32>> = history.iter().map(|x| x.0).collect();
+                                live_ui::sparkline(p, &v, TEAL);
+                            });
+                            ui::theme::card(&mut c[1], |p| {
+                                p.heading("RAM history");
+                                let v: Vec<Option<f32>> = history.iter().map(|x| x.1).collect();
+                                live_ui::sparkline(p, &v, GREEN);
+                            });
+                        });
+                        ui.label(format!(
+                            "CPU {} · RAM {}",
+                            data.cpu
+                                .map(|v| format!("{v:.1}%"))
+                                .unwrap_or("no data".into()),
+                            data.mem_percent()
+                                .map(|v| format!("{v:.1}%"))
+                                .unwrap_or("no data".into())
+                        ));
+                    }
+                    "Disk" => {
+                        ui.label(format!(
+                            "Disk active {} · Read {} · Write {}",
+                            data.disk_active
+                                .map(|x| format!("{x:.1}%"))
+                                .unwrap_or("no data".into()),
+                            data.disk_read_bps.map(fmt_rate).unwrap_or("no data".into()),
+                            data.disk_write_bps
+                                .map(fmt_rate)
+                                .unwrap_or("no data".into())
+                        ));
+                        egui::Grid::new("live_volumes")
+                            .striped(true)
+                            .show(ui, |ui| {
+                                for h in ["Volume", "Size", "Used", "Free", "Used %"] {
+                                    ui.strong(h);
+                                }
+                                ui.end_row();
+                                for v in &data.volumes {
+                                    let used = v.size.saturating_sub(v.free);
+                                    ui.label(&v.name);
+                                    ui.label(fmt_bytes(v.size));
+                                    ui.label(fmt_bytes(used));
+                                    ui.label(fmt_bytes(v.free));
+                                    if v.size > 0 {
+                                        ui.label(format!(
+                                            "{:.1}%",
+                                            used as f64 * 100.0 / v.size as f64
+                                        ));
+                                    } else {
+                                        ui.weak("no data");
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    }
+                    "Network" => {
+                        egui::Grid::new("live_nics").striped(true).show(ui, |ui| {
+                            for h in ["Adapter", "↓ Receive", "↑ Send", "Link speed"] {
+                                ui.strong(h);
+                            }
+                            ui.end_row();
+                            for n in &data.nics {
+                                ui.label(&n.name);
+                                ui.label(fmt_rate(n.rx_bps));
+                                ui.label(fmt_rate(n.tx_bps));
+                                ui.label(if n.link_bits > 0 {
+                                    format!("{} Mbps", n.link_bits / 1_000_000)
+                                } else {
+                                    "no data".into()
+                                });
+                                ui.end_row();
+                            }
+                        });
+                    }
+                    _ => {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.live_process_filter)
+                                    .hint_text("Filter process name"),
+                            );
+                            egui::ComboBox::from_label("Sort by")
+                                .selected_text(&self.live_process_sort)
+                                .show_ui(ui, |ui| {
+                                    for s in ["CPU", "Memory", "I/O"] {
+                                        ui.selectable_value(
+                                            &mut self.live_process_sort,
+                                            s.into(),
+                                            s,
+                                        );
+                                    }
+                                });
+                        });
+                        let q = self.live_process_filter.to_lowercase();
+                        let mut procs: Vec<_> = data
+                            .processes
+                            .iter()
+                            .filter(|p| q.is_empty() || p.name.to_lowercase().contains(&q))
+                            .collect();
+                        match self.live_process_sort.as_str() {
+                            "Memory" => procs.sort_by_key(|p| std::cmp::Reverse(p.mem)),
+                            "I/O" => procs.sort_by_key(|p| std::cmp::Reverse(p.io_bps)),
+                            _ => procs.sort_by(|a, b| {
+                                b.cpu.unwrap_or(-1.0).total_cmp(&a.cpu.unwrap_or(-1.0))
+                            }),
+                        };
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            egui::Grid::new("live_processes")
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    for h in [
+                                        "PID",
+                                        "Process",
+                                        "CPU",
+                                        "Memory",
+                                        "I/O (disk + network)",
+                                        "Action",
+                                    ] {
+                                        ui.strong(h);
+                                    }
+                                    ui.end_row();
+                                    for p in procs {
+                                        ui.label(p.pid.to_string());
+                                        ui.label(&p.name);
+                                        ui.label(
+                                            p.cpu
+                                                .map(|v| format!("{v:.1}%"))
+                                                .unwrap_or_else(|| "no data".into()),
+                                        );
+                                        ui.label(fmt_bytes(p.mem));
+                                        ui.label(fmt_rate(p.io_bps));
+                                        if ui.small_button("End task").clicked() {
+                                            end_choice = Some((ip.clone(), p.pid.to_string()));
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                    }
+                }
+            } else if host_error.is_some() {
+                ui.colored_label(
+                    ORANGE,
+                    host_error
+                        .as_deref()
+                        .unwrap_or("Waiting for first collection"),
+                );
+            }
+            self.tick_live(
+                ctx,
+                &self
+                    .selected_ips()
+                    .into_iter()
+                    .filter(|ip| {
+                        self.devices.values().any(|d| {
+                            d.ip.to_string() == *ip
+                                && d.status == Status::Online
+                                && (d.open_ports.contains(&135) || d.open_ports.contains(&445))
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+        if let Some((ip, pid)) = end_choice {
+            let target = self
+                .winrm_targets()
+                .get(&ip)
+                .cloned()
+                .unwrap_or_else(|| ip.clone());
+            self.ask(
+                format!(
+                    "End process PID {} on {}? Unsaved work in that process may be lost.",
+                    pid, ip
+                ),
+                move |app| {
+                    app.bulk_on(vec![ip], "End process", true, move |c, host| {
+                        ops::end_process(c, host, &target, &pid)
+                    });
+                },
+            );
+        }
+    }
+
+    fn tick_live(&mut self, ctx: &egui::Context, manageable: &[String]) {
+        let routes: Vec<Ipv4Addr> = manageable.iter().filter_map(|ip| ip.parse().ok()).collect();
+        if !self.check_route(&routes) {
+            ctx.request_repaint_after(Duration::from_secs(1));
+            return;
+        }
+        let names = self.winrm_targets();
+        for ip in self.live.due(manageable, Instant::now()) {
+            let creds = self.host_creds.get(&ip).unwrap_or(&self.creds).clone();
+            let name = names.get(&ip).cloned().unwrap_or_else(|| ip.clone());
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let result = collect::metrics(&creds, &ip, &name)
+                    .map_err(|error| ops::explain(&error).unwrap_or(error));
+                tx.send(Event::Metrics { ip, result });
+            });
+        }
+        ctx.request_repaint_after(Duration::from_secs(1));
+    }
+
+    fn ui_activity_log(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("OPERATIONS  /  HISTORY")
+                        .small()
+                        .strong()
+                        .color(TEAL),
+                );
+                ui.heading(RichText::new("Activity log").size(25.0).strong());
+                ui.label(
+                    RichText::new(format!(
+                        "{} recorded entries · local execution history",
+                        self.log.len()
+                    ))
+                    .color(GREY),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Copy all").clicked() {
+                    ui.output_mut(|output| output.copied_text = self.log.join("\n"));
+                }
+                if ui.button("Clear log").clicked() {
+                    self.log.clear();
+                }
+            });
+        });
+        ui.add_space(8.0);
+        ui::theme::card(ui, |card| {
+            card.horizontal(|ui| {
+                ui.heading("Active tasks");
+                ui.weak(format!("{} queue(s)", self.bulk_cancels.len()));
+                if !self.bulk_cancels.is_empty() && ui.button("Stop all queued work").clicked() {
+                    for task in self.bulk_cancels.values() {
+                        task.stop.store(true, Ordering::Relaxed);
+                    }
+                    self.log("Stop requested for all task queues. In-flight Windows commands will finish; queued hosts will be skipped.");
+                }
+            });
+            if self.bulk_cancels.is_empty() {
+                card.weak("No remote action queues are running.");
+            } else {
+                let ids: Vec<u64> = self.bulk_cancels.keys().copied().collect();
+                for id in ids {
+                    let mut stop_requested = false;
+                    if let Some(task) = self.bulk_cancels.get_mut(&id) {
+                        card.horizontal(|ui| {
+                            ui.label(RichText::new(&task.label).strong());
+                            ui.weak(format!("{} / {} host(s)", task.finished, task.hosts.len()));
+                            ui.weak(format!("{} OK · {} failed", task.succeeded, task.failed));
+                            ui.weak(format!("{}s", task.started.elapsed().as_secs()));
+                            let already_stopping = task.stop.load(Ordering::Relaxed);
+                            if ui
+                                .add_enabled(
+                                    !already_stopping,
+                                    egui::Button::new(if already_stopping {
+                                        "Stopping queued hosts…"
+                                    } else {
+                                        "Stop queued hosts"
+                                    }),
+                                )
+                                .clicked()
+                            {
+                                task.stop.store(true, Ordering::Relaxed);
+                                stop_requested = true;
+                            }
+                        });
+                        card.add(
+                            egui::ProgressBar::new(
+                                (task.finished as f32 / task.hosts.len().max(1) as f32)
+                                    .clamp(0.0, 1.0),
+                            )
+                            .text(format!(
+                                "{} of {} completed",
+                                task.finished,
+                                task.hosts.len()
+                            )),
+                        );
+                    }
+                    if stop_requested {
+                        self.log(format!(
+                            "Stop requested for task queue #{}; active host commands will finish.",
+                            id
+                        ));
+                    }
+                }
+            }
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.activity_log_filter)
+                    .desired_width(340.0)
+                    .hint_text("Filter by host, action, or result"),
+            );
+            if ui.small_button("Clear filter").clicked() {
+                self.activity_log_filter.clear();
+            }
+            ui.label(
+                RichText::new("Newest entries appear at the bottom")
+                    .small()
+                    .color(GREY),
+            );
+        });
+        ui.separator();
+        let filter = self.activity_log_filter.trim().to_lowercase();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let mut shown = 0usize;
+                for line in &self.log {
+                    if !filter.is_empty() && !line.to_lowercase().contains(&filter) {
+                        continue;
+                    }
+                    shown += 1;
+                    let color = if line.contains("[FAIL]") {
+                        RED
+                    } else if line.contains("[WARN]") || line.contains("hint:") {
+                        ORANGE
+                    } else if line.contains("[OK  ]") {
+                        GREEN
+                    } else {
+                        GREY
+                    };
+                    ui.add(
+                        egui::Label::new(RichText::new(line).monospace().size(12.0).color(color))
+                            .wrap(),
+                    );
+                }
+                if shown == 0 {
+                    ui.add_space(24.0);
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            RichText::new(if self.log.is_empty() {
+                                "No activity recorded yet."
+                            } else {
+                                "No entries match this filter."
+                            })
+                            .color(GREY),
+                        );
+                    });
+                }
+            });
+    }
+
+    fn ui_network_page(&mut self, ui: &mut egui::Ui) {
+        let n_all = self.devices.len();
+        let n_on = self
+            .devices
+            .values()
+            .filter(|d| d.status == Status::Online)
+            .count();
+        let n_off = self
+            .devices
+            .values()
+            .filter(|d| d.status == Status::Offline)
+            .count();
+        let mut select_shown = false;
+        let mut select_online = false;
+        let mut clear_selection = false;
+        ui.horizontal(|ui| {
+            ui.heading("Network");
+            ui.separator();
+            ui.selectable_value(&mut self.tab, Tab::All, format!("All devices · {}", n_all));
+            ui.selectable_value(&mut self.tab, Tab::Online, format!("Online · {}", n_on));
+            ui.selectable_value(&mut self.tab, Tab::Offline, format!("Offline · {}", n_off));
+            if ui.button("Select shown").clicked() {
+                select_shown = true;
+            }
+            if ui.button("Select online").clicked() {
+                select_online = true;
+            }
+            if ui.button("Clear selection").clicked() {
+                clear_selection = true;
+            }
+        });
+        let query = self.filter.trim().to_lowercase();
+        let rows: Vec<Device> = self
+            .devices
+            .values()
+            .filter(|device| {
+                let status_matches = match self.tab {
+                    Tab::Online => device.status == Status::Online,
+                    Tab::Offline => device.status == Status::Offline,
+                    _ => true,
+                };
+                status_matches
+                    && (query.is_empty()
+                        || device.ip.to_string().contains(&query)
+                        || device
+                            .hostname
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_lowercase()
+                            .contains(&query)
+                        || device
+                            .user
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_lowercase()
+                            .contains(&query)
+                        || device
+                            .vendor
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_lowercase()
+                            .contains(&query)
+                        || device
+                            .mac
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_lowercase()
+                            .contains(&query))
+            })
+            .cloned()
+            .collect();
+        if select_shown {
+            self.selected.extend(rows.iter().map(|device| device.ip));
+        }
+        if select_online {
+            self.selected.extend(
+                self.devices
+                    .values()
+                    .filter(|device| device.status == Status::Online)
+                    .map(|device| device.ip),
+            );
+        }
+        if clear_selection {
+            self.selected.clear();
+        }
+
+        ui.add_space(6.0);
+        ui.columns(4, |columns| {
+            for (column, (label, value, note, color)) in columns.iter_mut().zip([
+                (
+                    "ENDPOINTS",
+                    n_all.to_string(),
+                    "Discovered in current scan".to_string(),
+                    TEAL,
+                ),
+                (
+                    "ONLINE",
+                    n_on.to_string(),
+                    "Responded to discovery".to_string(),
+                    GREEN,
+                ),
+                (
+                    "OFFLINE",
+                    n_off.to_string(),
+                    "No response confirmed".to_string(),
+                    GREY,
+                ),
+                (
+                    "SELECTED",
+                    self.selected.len().to_string(),
+                    "Ready for actions".to_string(),
+                    ORANGE,
+                ),
+            ]) {
+                ui::theme::stat_card(column, label, &value, &note, color);
+            }
+        });
+        ui.add_space(6.0);
+        egui::CollapsingHeader::new("Network map and visual grouping")
+            .default_open(true)
+            .show(ui, |ui| {
+                ui::widgets::network_map(ui, &rows, &mut self.selected, &mut self.map_zoom)
+            });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Endpoint inventory").size(17.0).strong());
+            ui.label(
+                RichText::new(format!("{} shown", rows.len()))
+                    .small()
+                    .color(GREY),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new("Click a row to select · double-click IP for details")
+                        .small()
+                        .color(GREY),
+                );
+            });
+        });
+        let table_action = ui::table::endpoint_table(ui, &rows, &mut self.selected);
+        if let Some(ip) = table_action.details {
+            self.details = Some(ip);
+            self.name_edit = self
+                .devices
+                .get(&u32::from(ip))
+                .and_then(|d| d.hostname.clone())
+                .unwrap_or_default();
+        }
+        if let Some(ip) = table_action.cancel_pending {
+            let targets = self.winrm_targets();
+            self.bulk_on(
+                vec![ip.to_string()],
+                "Cancel pending job",
+                false,
+                move |c, target_ip| {
+                    ops::abort(
+                        c,
+                        target_ip,
+                        targets
+                            .get(target_ip)
+                            .map(String::as_str)
+                            .unwrap_or(target_ip),
+                    )
+                },
+            );
+        }
+    }
+
     fn ui_center(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default().show(ctx, |ui| {
+            if self.tab == Tab::ActivityLog {
+                self.ui_activity_log(ui);
+                return;
+            }
+            if self.tab == Tab::LiveMonitor {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                    .show(ui, |ui| self.ui_live_monitor(ctx, ui));
+                return;
+            }
+            if self.tab == Tab::Monitoring {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                    .show(ui, |ui| self.ui_endpoint_monitoring(ctx, ui));
+                return;
+            }
+            if self.tab == Tab::Actions {
+                self.ui_action_center(ui);
+                return;
+            }
+            if matches!(self.tab, Tab::All | Tab::Online | Tab::Offline) {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.ui_network_page(ui));
+                return;
+            }
             let n_all = self.devices.len();
             let n_on = self.devices.values().filter(|d| d.status == Status::Online).count();
             let n_off = self.devices.values().filter(|d| d.status == Status::Offline).count();
             let mut select_shown = false;
             ui.horizontal(|ui| {
+                ui.heading("Network");
+                ui.separator();
                 ui.selectable_value(&mut self.tab, Tab::All, format!("All Devices ({})", n_all));
                 ui.selectable_value(&mut self.tab, Tab::Online, format!("Online ({})", n_on));
                 ui.selectable_value(&mut self.tab, Tab::Offline, format!("Offline ({})", n_off));
-                ui.separator();
-                ui.label("Filter:");
-                ui.add(egui::TextEdit::singleline(&mut self.filter).desired_width(200.0).hint_text("ip / host / user / vendor / mac"));
                 if ui.button("Select shown").clicked() {
                     select_shown = true;
                 }
@@ -1106,6 +3382,10 @@ impl App {
                     Tab::All => true,
                     Tab::Online => d.status == Status::Online,
                     Tab::Offline => d.status == Status::Offline,
+                    Tab::LiveMonitor => false,
+                    Tab::Monitoring => false,
+                    Tab::Actions => false,
+                    Tab::ActivityLog => false,
                 })
                 .filter(|d| {
                     q.is_empty()
@@ -1199,15 +3479,20 @@ impl App {
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         // Credentials
-        if self.show_creds {
+        if self.show_creds && !self.minimized_windows.contains("credentials") {
             let mut open = true;
             let mut apply = false;
             let mut test = false;
             let mut clear = false;
             let mut remove_selected_profiles = false;
-            egui::Window::new("Admin credentials").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            egui::Window::new("Admin credentials").title_bar(false).collapsible(false).resizable(true).default_width(600.0).show(ctx, |ui| {
+                let (minimize, close) = dialog_titlebar(ui, "Admin credentials");
+                if minimize { self.minimized_windows.insert("credentials".into()); }
+                if close { open = false; }
                 ui.label("Choose the Windows account for remote actions.");
-                ui.label("For a workgroup PC, use its computer name as Domain / PC name and enter its local admin account.");
+                ui.label("Domain account: enter the domain and username; the domain controller and DNS must be reachable for network sign-in.");
+                ui.label("Different local password per PC: enter that PC's computer name and local username. Select one PC at a time to save a separate profile.");
+                ui.label("Username can be the account alone, or DOMAIN\\username with Domain / PC name left blank.");
                 ui.label("Leave account fields empty for your current Windows login. Credentials stay in memory only.");
                 ui.add_space(4.0);
                 egui::Grid::new("credgrid").num_columns(2).show(ui, |ui| {
@@ -1218,16 +3503,50 @@ impl App {
                     ui.add(egui::TextEdit::singleline(&mut self.cred_edit.user).desired_width(220.0));
                     ui.end_row();
                     ui.label("Password:");
-                    ui.add(egui::TextEdit::singleline(&mut self.cred_edit.pass).password(true).desired_width(220.0));
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.cred_edit.pass)
+                            .password(!self.reveal_cred_password)
+                            .desired_width(190.0));
+                        let (rect, response) = ui.allocate_exact_size(egui::vec2(26.0, 24.0), egui::Sense::click());
+                        let center = rect.center();
+                        let color = ui.visuals().text_color();
+                        let stroke = egui::Stroke::new(1.2_f32, color);
+                        let points = [
+                            center + egui::vec2(-8.0, 0.0),
+                            center + egui::vec2(-4.0, -4.0),
+                            center + egui::vec2(0.0, -5.0),
+                            center + egui::vec2(4.0, -4.0),
+                            center + egui::vec2(8.0, 0.0),
+                            center + egui::vec2(4.0, 4.0),
+                            center + egui::vec2(0.0, 5.0),
+                            center + egui::vec2(-4.0, 4.0),
+                            center + egui::vec2(-8.0, 0.0),
+                        ];
+                        for pair in points.windows(2) {
+                            ui.painter().line_segment([pair[0], pair[1]], stroke);
+                        }
+                        ui.painter().circle_filled(center, 2.0, color);
+                        if !self.reveal_cred_password {
+                            ui.painter().line_segment([
+                                center + egui::vec2(-7.0, 7.0),
+                                center + egui::vec2(7.0, -7.0),
+                            ], stroke);
+                        }
+                        let response = response.on_hover_text(if self.reveal_cred_password { "Hide password" } else { "Show password" });
+                        if response.clicked() {
+                            self.reveal_cred_password = !self.reveal_cred_password;
+                        }
+                    });
                     ui.end_row();
                     ui.label("Test against IP:");
-                    ui.add(egui::TextEdit::singleline(&mut self.test_ip).desired_width(220.0).hint_text("192.168.1.20"));
+                    ui.add(egui::TextEdit::singleline(&mut self.test_ip).desired_width(220.0).hint_text("192.0.2.20"));
                     ui.end_row();
                 });
                 ui.add_space(6.0);
+                ui.label("Test checks SMB login to this IP using the values shown. Selecting one PC fills its IP and loads its saved profile. It does not prove RPC/session permissions.");
                 ui.checkbox(&mut self.cred_apply_selected, "Apply this account only to selected hosts");
                 if self.cred_apply_selected {
-                    ui.label(format!("{} host(s) selected. A username can have a different password on each PC.", self.selected.len()));
+                    ui.label(format!("{} host(s) selected. For unique passwords, select one PC, apply its profile, then repeat for each PC.", self.selected.len()));
                 } else {
                     ui.label("This account is the default for hosts without a host-specific profile.");
                 }
@@ -1235,7 +3554,7 @@ impl App {
                     if ui.button("Apply").clicked() {
                         apply = true;
                     }
-                    if ui.button("Test").clicked() {
+                    if ui.button("Test SMB login").clicked() {
                         test = true;
                     }
                     if ui.button("Clear").clicked() {
@@ -1320,12 +3639,13 @@ impl App {
             }
             if !open {
                 self.show_creds = false;
+                self.reveal_cred_password = false;
             }
         }
 
         // Agentless command palette. Commands are parsed locally and only map to
         // a small app allowlist; arbitrary shell text is never sent from this box.
-        if self.show_command {
+        if self.show_command && !self.minimized_windows.contains("quick") {
             let mut open = true;
             let mut scan_apps = false;
             let mut app_action: Option<(usize, bool)> = None;
@@ -1334,21 +3654,32 @@ impl App {
             let mut close_manual = false;
             let mut navigate_manual = false;
             let mut open_manual_text = false;
-            egui::Window::new("Quick Command").open(&mut open).collapsible(false).resizable(true).show(ctx, |ui| {
-                let only_ip = if self.selected.len() == 1 { self.selected_ips().first().map(|ip| ip.to_string()).unwrap_or_default() } else { String::new() };
-                ui.label(if only_ip.is_empty() { "Select exactly one host to scan and control its installed apps.".to_string() } else { format!("Target: {}", only_ip) });
-                if ui.button("Scan installed applications on this PC").clicked() { scan_apps = true; }
-                if self.quick_apps_host == only_ip && !self.quick_apps.is_empty() {
-                    ui.label(format!("{} installed entries found. Select an app, then open or close it.", self.quick_apps.len()));
-                    egui::ScrollArea::vertical().max_height(190.0).show(ui, |ui| {
+            egui::Window::new("Quick Command").title_bar(false).collapsible(false).default_pos([70.0, 125.0]).default_size([860.0, 760.0]).min_size([680.0, 520.0]).resizable(true).show(ctx, |ui| {
+                let (minimize, close) = dialog_titlebar(ui, "Quick Command");
+                if minimize { self.minimized_windows.insert("quick".into()); }
+                if close { open = false; }
+                egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(620.0).show(ui, |ui| {
+                self.ui_endpoint_picker(ui, "quick-targets");
+                let selected_for_ui = self.selected_ips();
+                ui.label(RichText::new(format!("App, browser, and text actions target all {} selected endpoint(s). Inventory is read from one host; select that host along with the destinations to use its app list.", selected_for_ui.len())).color(TEAL));
+                let only_ip = if selected_for_ui.len() == 1 { selected_for_ui.first().cloned().unwrap_or_default() } else { String::new() };
+                let inventory_host_selected = selected_for_ui.iter().any(|ip| ip == &self.quick_apps_host);
+                ui.label(if only_ip.is_empty() { "Select one host to scan its app inventory. Actions below still support multiple selected endpoints.".to_string() } else { format!("Inventory host: {}", only_ip) });
+                if ui.add_enabled(selected_for_ui.len() == 1, egui::Button::new("Scan installed applications on this PC")).clicked() { scan_apps = true; }
+                if inventory_host_selected && !self.quick_apps.is_empty() {
+                    ui.label(format!("{} installed entries from {}. Open/Close applies to all selected endpoints.", self.quick_apps.len(), self.quick_apps_host));
+                    if let Some(status) = &self.quick_apps_status {
+                        ui.label(RichText::new(format!("Partial inventory: {}", status)).color(ORANGE));
+                    }
+                    egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
                         egui::Grid::new("quick_installed_apps").striped(true).show(ui, |ui| {
                             ui.strong("Application"); ui.strong("Version"); ui.strong("Actions"); ui.end_row();
                             for (idx, app) in self.quick_apps.iter().enumerate() {
                                 ui.selectable_value(&mut self.quick_app_selected, Some(idx), &app.name);
                                 ui.label(&app.version);
                                 ui.horizontal(|ui| {
-                                    if ui.small_button("Open").clicked() { app_action = Some((idx, true)); }
-                                    if ui.small_button("Close").clicked() { app_action = Some((idx, false)); }
+                                    if ui.small_button("Open all").clicked() { app_action = Some((idx, true)); }
+                                    if ui.small_button("Close all").clicked() { app_action = Some((idx, false)); }
                                 });
                                 ui.end_row();
                             }
@@ -1357,7 +3688,15 @@ impl App {
                     ui.separator();
                     if ui.button("Open search or link in selected browser").clicked() { navigate = true; }
                 } else if !only_ip.is_empty() {
-                    ui.label(RichText::new("No app list loaded for this selected host yet. Scan it above.").color(GREY));
+                    if self.quick_apps_host == only_ip {
+                        if let Some(status) = &self.quick_apps_status {
+                            ui.label(RichText::new(format!("Application inventory unavailable: {}", status)).color(ORANGE));
+                        } else {
+                            ui.label(RichText::new("No application entries were returned for this host.").color(GREY));
+                        }
+                    } else {
+                        ui.label(RichText::new("No app list loaded for this selected host yet. Scan it above.").color(GREY));
+                    }
                 }
                 ui.separator();
                 ui.label("Browser URL or search (works with a scanned or manually named browser):");
@@ -1382,6 +3721,7 @@ impl App {
                 ui.add(egui::TextEdit::multiline(&mut self.quick_text).desired_width(410.0).desired_rows(4).hint_text("Type up to 4 KiB of text"));
                 if ui.button("Open text in app name").clicked() { open_manual_text = true; }
                 ui.label(RichText::new("Visible app actions need a logged-in target user. Typed text is created in that user's Documents\\LanAdminCentral folder and opened on the desktop (4 KiB limit). YouTube requests muted autoplay; browser or site restrictions can still require a click. Kiosk mode hides browser controls; Alt+F4 closes the kiosk window.").color(GREY).small());
+                });
             });
             let selected_ips = self.selected_ips();
             if scan_apps {
@@ -1402,102 +3742,102 @@ impl App {
                 }
             }
             if let Some((idx, do_open)) = app_action {
-                if let (Some(ip), Some(app)) =
-                    (selected_ips.first(), self.quick_apps.get(idx).cloned())
-                {
-                    let server = self
-                        .winrm_targets()
-                        .get(ip)
-                        .cloned()
-                        .unwrap_or_else(|| ip.clone());
-                    if let Some(path) = app.launch_path.clone() {
-                        let target = ip.clone();
-                        let server = server.clone();
-                        let host = ip.to_string();
-                        if do_open {
-                            self.ask(
+                if !selected_ips.is_empty() {
+                    if let Some(app) = self.quick_apps.get(idx).cloned() {
+                        let ips = selected_ips.clone();
+                        let targets = self.winrm_targets();
+                        let host_count = ips.len();
+                        if let Some(path) = app.launch_path.clone() {
+                            if do_open {
+                                self.ask(
                                 format!(
-                                    "Open '{}' on {} in the logged-in user's desktop?",
-                                    app.name, host
+                                    "Open '{}' on {} selected PC(s) in each logged-in user's desktop?",
+                                    app.name, host_count
                                 ),
                                 move |a| {
                                     a.bulk_on(
-                                        vec![target.clone()],
+                                        ips,
                                         "Open installed app",
                                         false,
                                         move |c, host| {
+                                            let server = targets.get(host).map(String::as_str).unwrap_or(host);
                                             ops::launch_installed_app(
-                                                c, host, &server, &path, "", false,
+                                                c, host, server, &path, "", false,
                                             )
                                         },
                                     );
                                 },
                             );
-                        } else {
-                            self.ask(
+                            } else {
+                                self.ask(
+                                    format!(
+                                    "Close '{}' on {} selected PC(s)? Unsaved work may be lost.",
+                                    app.name, host_count
+                                ),
+                                    move |a| {
+                                        a.bulk_on(
+                                            ips,
+                                            "Close installed app",
+                                            true,
+                                            move |c, host| {
+                                                let server = targets
+                                                    .get(host)
+                                                    .map(String::as_str)
+                                                    .unwrap_or(host);
+                                                ops::close_installed_app(c, host, &server, &path)
+                                            },
+                                        );
+                                    },
+                                );
+                            }
+                        } else if ops::manual_app_executable(&app.name).is_some() {
+                            let name = app.name.clone();
+                            if do_open {
+                                self.ask(
                                 format!(
-                                    "Close '{}' on {}? Unsaved work may be lost.",
-                                    app.name, host
+                                    "Open '{}' on {} selected PC(s) in each logged-in user's desktop?",
+                                    name, host_count
                                 ),
                                 move |a| {
-                                    let server = server.clone();
                                     a.bulk_on(
-                                        vec![target],
-                                        "Close installed app",
-                                        true,
-                                        move |c, host| {
-                                            ops::close_installed_app(c, host, &server, &path)
-                                        },
-                                    );
-                                },
-                            );
-                        }
-                    } else if ops::manual_app_executable(&app.name).is_some() {
-                        let target = ip.clone();
-                        let server = server.clone();
-                        let name = app.name.clone();
-                        let host = target.clone();
-                        if do_open {
-                            self.ask(
-                                format!(
-                                    "Open '{}' on {} in the logged-in user's desktop?",
-                                    name, host
-                                ),
-                                move |a| {
-                                    a.bulk_on(
-                                        vec![target],
+                                        ips,
                                         "Open installed app",
                                         false,
                                         move |c, host| {
+                                            let server = targets.get(host).map(String::as_str).unwrap_or(host);
                                             ops::launch_named_app(
-                                                c, host, &server, &name, "", false,
+                                                c, host, server, &name, "", false,
                                             )
                                         },
                                     );
                                 },
                             );
-                        } else {
-                            self.ask(
-                                format!("Close '{}' on {}? Unsaved work may be lost.", name, host),
+                            } else {
+                                self.ask(format!("Close '{}' on {} selected PC(s)? Unsaved work may be lost.", name, host_count),
                                 move |a| {
-                                    let server = server.clone();
                                     a.bulk_on(
-                                        vec![target],
+                                        ips,
                                         "Close installed app",
                                         true,
                                         move |c, host| {
+                                            let server = targets.get(host).map(String::as_str).unwrap_or(host);
                                             ops::close_named_app(c, host, &server, &name)
                                         },
                                     );
                                 },
                             );
+                            }
+                        } else {
+                            self.log(format!(
+                                "{} has no usable executable path or supported executable name.",
+                                app.name
+                            ));
                         }
-                    } else {
-                        self.log(format!(
-                            "{} has no usable executable path or supported executable name.",
-                            app.name
-                        ));
                     }
+                } else {
+                    self.log(
+                        "Select one or more endpoints before opening or closing an installed app.",
+                    );
                 }
             }
             if navigate {
@@ -1506,8 +3846,8 @@ impl App {
                     .quick_app_selected
                     .and_then(|i| self.quick_apps.get(i))
                     .cloned();
-                if selected_ips.len() != 1 {
-                    self.log("Select exactly one host first.");
+                if selected_ips.is_empty() {
+                    self.log("Select one or more endpoints first.");
                 } else if let Some(app) = app {
                     if !ops::manual_app_executable(&app.name)
                         .map(|(_, _, browser)| browser)
@@ -1532,18 +3872,14 @@ impl App {
                             });
                         }
                         let fullscreen = self.quick_fullscreen;
-                        let target = selected_ips[0].clone();
-                        let server = self
-                            .winrm_targets()
-                            .get(&target)
-                            .cloned()
-                            .unwrap_or_else(|| target.clone());
-                        let host = target.clone();
+                        let ips = selected_ips.clone();
+                        let targets = self.winrm_targets();
+                        let host_count = ips.len();
                         self.ask(
                             format!(
-                                "Open this page in {} on {}{}?\n{}",
+                                "Open this page in {} on {} selected PC(s){}?\n{}",
                                 app.name,
-                                host,
+                                host_count,
                                 if fullscreen {
                                     " (fullscreen requested)"
                                 } else {
@@ -1552,16 +3888,13 @@ impl App {
                                 url
                             ),
                             move |a| {
-                                a.bulk_on(
-                                    vec![target],
-                                    "Open browser page",
-                                    false,
-                                    move |c, host| {
-                                        ops::launch_named_app(
-                                            c, host, &server, &app.name, &url, fullscreen,
-                                        )
-                                    },
-                                );
+                                a.bulk_on(ips, "Open browser page", false, move |c, host| {
+                                    let server =
+                                        targets.get(host).map(String::as_str).unwrap_or(host);
+                                    ops::launch_named_app(
+                                        c, host, server, &app.name, &url, fullscreen,
+                                    )
+                                });
                             },
                         );
                     } else {
@@ -1572,29 +3905,30 @@ impl App {
                 }
             }
             if launch_manual {
-                if selected_ips.len() != 1 {
-                    self.log("Select exactly one host first.");
+                if selected_ips.is_empty() {
+                    self.log("Select one or more endpoints first.");
                 } else {
-                    let target = selected_ips[0].clone();
+                    let ips = selected_ips.clone();
+                    let targets = self.winrm_targets();
+                    let host_count = ips.len();
                     let name = self.quick_manual_app.trim().to_string();
                     if name.is_empty() {
                         self.log("Enter an executable name such as msedge.exe or notepad.exe.");
                     } else {
-                        let host = target.clone();
-                        let server = self
-                            .winrm_targets()
-                            .get(&target)
-                            .cloned()
-                            .unwrap_or_else(|| target.clone());
                         self.ask(
-                            format!("Open {} on {} in the logged-in user's desktop?", name, host),
+                            format!(
+                                "Open {} on {} selected PC(s) in each logged-in user's desktop?",
+                                name, host_count
+                            ),
                             move |a| {
                                 a.bulk_on(
-                                    vec![target],
+                                    ips,
                                     "Open app by executable name",
                                     false,
                                     move |c, host| {
-                                        ops::launch_named_app(c, host, &server, &name, "", false)
+                                        let server =
+                                            targets.get(host).map(String::as_str).unwrap_or(host);
+                                        ops::launch_named_app(c, host, server, &name, "", false)
                                     },
                                 );
                             },
@@ -1603,8 +3937,8 @@ impl App {
                 }
             }
             if navigate_manual {
-                if selected_ips.len() != 1 {
-                    self.log("Select exactly one host first.");
+                if selected_ips.is_empty() {
+                    self.log("Select one or more endpoints first.");
                 } else if let Some(mut url) = ops::web_navigation_target(&self.quick_web_input) {
                     let name = if self.quick_manual_app.trim().is_empty() {
                         self.quick_text_app.trim().to_string()
@@ -1647,23 +3981,24 @@ impl App {
                         }
                         let fullscreen = self.quick_fullscreen;
 
-                        let target = selected_ips[0].clone();
-                        let server = self
-                            .winrm_targets()
-                            .get(&target)
-                            .cloned()
-                            .unwrap_or_else(|| target.clone());
-                        let host = target.clone();
+                        let ips = selected_ips.clone();
+                        let targets = self.winrm_targets();
+                        let host_count = ips.len();
                         self.ask(
-                            format!("Open this page with {} on {}?\n{}", name, host, url),
+                            format!(
+                                "Open this page with {} on {} selected PC(s)?\n{}",
+                                name, host_count, url
+                            ),
                             move |a| {
                                 a.bulk_on(
-                                    vec![target],
+                                    ips,
                                     "Open URL in named browser",
                                     false,
                                     move |c, host| {
+                                        let server =
+                                            targets.get(host).map(String::as_str).unwrap_or(host);
                                         ops::launch_named_app(
-                                            c, host, &server, &name, &url, fullscreen,
+                                            c, host, server, &name, &url, fullscreen,
                                         )
                                     },
                                 );
@@ -1675,68 +4010,62 @@ impl App {
                 }
             }
             if close_manual {
-                if selected_ips.len() != 1 {
-                    self.log("Select exactly one host first.");
+                if selected_ips.is_empty() {
+                    self.log("Select one or more endpoints first.");
                 } else {
-                    let target = selected_ips[0].clone();
+                    let ips = selected_ips.clone();
+                    let targets = self.winrm_targets();
+                    let host_count = ips.len();
                     let name = if self.quick_manual_app.trim().is_empty() {
                         "notepad.exe".to_string()
                     } else {
                         self.quick_manual_app.trim().to_string()
                     };
-                    let host = target.clone();
-                    let server = self
-                        .winrm_targets()
-                        .get(&target)
-                        .cloned()
-                        .unwrap_or_else(|| target.clone());
                     self.ask(
                         format!(
-                            "Close all {} processes on {}? Unsaved work may be lost.",
-                            name, host
+                            "Close all {} processes on {} selected PC(s)? Unsaved work may be lost.",
+                            name, host_count
                         ),
                         move |a| {
                             a.bulk_on(
-                                vec![target],
+                                ips,
                                 "Close app by executable name",
                                 true,
-                                move |c, host| ops::close_named_app(c, host, &server, &name),
+                                move |c, host| {
+                                    let server = targets.get(host).map(String::as_str).unwrap_or(host);
+                                    ops::close_named_app(c, host, server, &name)
+                                },
                             );
                         },
                     );
                 }
             }
             if open_manual_text {
-                if selected_ips.len() != 1 {
-                    self.log("Select exactly one host first.");
+                if selected_ips.is_empty() {
+                    self.log("Select one or more endpoints first.");
                 } else if self.quick_text.len() > 4 * 1024 {
                     self.log("Text is limited to 4 KiB for a safe target-side command line.");
                 } else {
-                    let target = selected_ips[0].clone();
-                    let server = self
-                        .winrm_targets()
-                        .get(&target)
-                        .cloned()
-                        .unwrap_or_else(|| target.clone());
+                    let ips = selected_ips.clone();
+                    let targets = self.winrm_targets();
+                    let host_count = ips.len();
                     let name = self.quick_manual_app.trim().to_string();
                     let text = self.quick_text.clone();
-                    let host = target.clone();
                     let display = if name.is_empty() {
                         "Notepad".to_string()
                     } else {
                         name.clone()
                     };
                     self.ask(
-                        format!("Open the text document in {} on {}?", display, host),
+                        format!(
+                            "Open the text document in {} on {} selected PC(s)?",
+                            display, host_count
+                        ),
                         move |a| {
-                            a.bulk_on(
-                                vec![target],
-                                "Open text in app name",
-                                false,
-                                move |c, host| {
-                                    ops::open_text_named_app(c, host, &server, &name, &text)
-                                },
-                            );
+                            a.bulk_on(ips, "Open text in app name", false, move |c, host| {
+                                let server = targets.get(host).map(String::as_str).unwrap_or(host);
+                                ops::open_text_named_app(c, host, server, &name, &text)
+                            });
                         },
                     );
                 }
@@ -1748,24 +4077,116 @@ impl App {
 
         // MSI deployment: packages are copied over the target's administrative
         // share and installed silently by a temporary SYSTEM scheduled task.
-        if self.show_software {
+        let mut software_uninstall_choice: Option<(String, String)> = None;
+        if self.show_software && !self.minimized_windows.contains("software") {
             let mut open = true;
             let mut install = false;
             let mut install_exe = false;
             let mut uninstall = false;
-            egui::Window::new("Software Deployment (MSI)").open(&mut open).collapsible(false).resizable(true).default_width(560.0).show(ctx, |ui| {
+            let mut uninstall_named = false;
+            let mut scan_inventory = false;
+            egui::Window::new("Software Management").title_bar(false).collapsible(false).resizable(true).default_pos([120.0, 140.0]).default_width(760.0).default_height(680.0).min_width(620.0).min_height(420.0).show(ctx, |ui| {
+                let (minimize, close) = dialog_titlebar(ui, "Software Management");
+                if minimize { self.minimized_windows.insert("software".into()); }
+                if close { open = false; }
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.heading("Software management");
+                self.ui_endpoint_picker(ui, "software-targets");
                 ui.label(format!("Windows targets: {} selected host(s)", self.selected.len()));
+                ui.horizontal(|ui| {
+                    ui.label("Installed software");
+                    if ui.add_enabled(!self.selected.is_empty(), egui::Button::new(format!("Scan selected PCs ({})", self.selected.len()))).clicked() { scan_inventory = true; }
+                });
+                ui.label(RichText::new("Scan the selected PCs, then choose Uninstall beside an MSI application. Non-MSI entries remain visible without an uninstall control.").color(GREY).small());
+                if self.results_title == "Installed programs" && !self.results.is_empty() {
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
+                        for result in &self.results {
+                            egui::CollapsingHeader::new(format!(
+                                "{}  ·  {}  ·  {}",
+                                result.ip,
+                                if result.ok { "Inventory ready" } else { "Scan failed" },
+                                result.title
+                            ))
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                if result.ok && !result.installed_apps.is_empty() {
+                                    ui.label(format!(
+                                        "{} installed application(s)",
+                                        result.installed_apps.len()
+                                    ));
+                                    egui::Grid::new(("software_inventory", &result.ip))
+                                        .striped(true)
+                                        .show(ui, |ui| {
+                                            ui.strong("Application");
+                                            ui.strong("Version");
+                                            ui.strong("Installer");
+                                            ui.strong("Action");
+                                            ui.end_row();
+                                            for app in &result.installed_apps {
+                                                ui.label(&app.name);
+                                                ui.label(if app.version.is_empty() {
+                                                    "Not available"
+                                                } else {
+                                                    &app.version
+                                                });
+                                                ui.label(if app.product_code.is_some() {
+                                                    "MSI"
+                                                } else {
+                                                    "Other / unknown"
+                                                });
+                                                if let Some(code) = &app.product_code {
+                                                    if ui.small_button("Uninstall MSI").clicked() {
+                                                        software_uninstall_choice =
+                                                            Some((app.name.clone(), code.clone()));
+                                                    }
+                                                } else {
+                                                    ui.label("—");
+                                                }
+                                                ui.end_row();
+                                            }
+                                        });
+                                } else if result.ok && !result.msi_products.is_empty() {
+                                    for (name, code) in &result.msi_products {
+                                        ui.horizontal(|ui| {
+                                            ui.label(format!("{}  ({})", name, code));
+                                            if ui.small_button("Uninstall MSI").clicked() {
+                                                software_uninstall_choice =
+                                                    Some((name.clone(), code.clone()));
+                                            }
+                                        });
+                                    }
+                                } else if result.ok {
+                                    ui.label("No installed application entries were returned.");
+                                } else {
+                                    ui.label(RichText::new(&result.text).small().color(RED));
+                                }
+                            });
+                        }
+                    });
+                }
+                ui.separator();
                 ui.label("Install MSI package from this PC:");
                 ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.msi_path).desired_width(430.0).hint_text("C:\\Packages\\Application.msi"));
-                    if ui.button("Install on selected").clicked() { install = true; }
+                    ui.add(egui::TextEdit::singleline(&mut self.msi_path).desired_width(340.0).hint_text("Choose an MSI package"));
+                    if ui.button("Browse…").clicked() {
+                        if let Some(path) = rfd::FileDialog::new().add_filter("Windows Installer package", &["msi"]).pick_file() {
+                            self.msi_path = path.display().to_string();
+                        }
+                    }
+                    if ui.button(format!("Install on {} selected", self.selected.len())).clicked() { install = true; }
                 });
                 ui.label(RichText::new("Uses /qn /norestart and returns an MSI log excerpt. MSI only; EXE setup switches vary by vendor.").color(GREY).small());
                 ui.separator();
                 ui.label("Install a vendor EXE installer:");
                 ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.exe_path).desired_width(430.0).hint_text("C:\\Packages\\Setup.exe"));
-                    if ui.button("Run EXE on selected").clicked() { install_exe = true; }
+                    ui.add(egui::TextEdit::singleline(&mut self.exe_path).desired_width(340.0).hint_text("Choose an EXE installer"));
+                    if ui.button("Browse…").clicked() {
+                        if let Some(path) = rfd::FileDialog::new().add_filter("Windows executable", &["exe"]).pick_file() {
+                            self.exe_path = path.display().to_string();
+                        }
+                    }
+                    if ui.button(format!("Run EXE on {} selected", self.selected.len())).clicked() { install_exe = true; }
                 });
                 ui.horizontal(|ui| {
                     ui.label("Documented installer switches:");
@@ -1782,18 +4203,37 @@ impl App {
                 ui.label("Uninstall MSI by ProductCode GUID:");
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut self.uninstall_code).desired_width(360.0).hint_text("{12345678-1234-1234-1234-123456789ABC}"));
-                    if ui.button("Uninstall on selected").clicked() { uninstall = true; }
+                    if ui.button(format!("Uninstall on {} selected", self.selected.len())).clicked() { uninstall = true; }
                 });
                 ui.label(RichText::new("Only Windows Installer (MSI) product codes are accepted. A reboot-required result is reported; the app will not reboot targets automatically.").color(GREY).small());
+                ui.separator();
+                ui.label("Uninstall an installed application by exact display name:");
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.uninstall_name).desired_width(360.0).hint_text("Exact name from Installed software scan"));
+                    if ui.button(format!("Find and uninstall on {} selected", self.selected.len())).clicked() { uninstall_named = true; }
+                });
+                ui.label(RichText::new("The app checks each selected PC's installed-program list and only uninstalls an exact MSI name match. EXE/store apps require their publisher's uninstaller.").color(GREY).small());
                 ui.label(RichText::new("Requires target C$ access and Remote Scheduled Tasks RPC. Local elevation alone does not grant target permissions.").color(GREY).small());
+                });
             });
-            if install || install_exe || uninstall {
+            if scan_inventory {
+                let targets = self.winrm_targets();
+                self.bulk("Installed programs", true, move |c, ip| {
+                    ops::installed_programs(
+                        c,
+                        ip,
+                        targets.get(ip).map(String::as_str).unwrap_or(ip),
+                    )
+                });
+            }
+            if install || install_exe || uninstall || uninstall_named {
                 let ips = self.selected_ips();
                 let package = self.msi_path.trim().to_string();
                 let exe = self.exe_path.trim().to_string();
                 let exe_args = self.exe_args.trim().to_string();
                 let exe_per_user = self.exe_per_user;
                 let product = self.uninstall_code.trim().to_string();
+                let app_name = self.uninstall_name.trim().to_string();
                 if ips.is_empty() {
                     self.log("Select at least one host before software deployment.");
                 } else if install_exe {
@@ -1836,6 +4276,17 @@ impl App {
                         }
                         _ => self.log("Enter a readable local .msi file path first."),
                     }
+                } else if uninstall_named {
+                    if app_name.is_empty() {
+                        self.log("Enter the exact installed application name first.");
+                    } else {
+                        let targets = self.winrm_targets();
+                        self.ask(format!("Find the exact installed app '{}' on {} selected PC(s), then uninstall it if it is an MSI?", app_name, ips.len()), move |app| {
+                            app.bulk_on(ips, "Software uninstall", true, move |c, ip| {
+                                ops::uninstall_msi_by_name(c, ip, targets.get(ip).map(String::as_str).unwrap_or(ip), &app_name)
+                            });
+                        });
+                    }
                 } else if product.is_empty() {
                     self.log("Enter the MSI ProductCode GUID first.");
                 } else {
@@ -1849,12 +4300,39 @@ impl App {
                 self.show_software = false;
             }
         }
+        if let Some((name, _product_code)) = software_uninstall_choice {
+            let ips = self.selected_ips();
+            if ips.is_empty() {
+                self.log("Select the endpoint(s) that should receive this uninstall before choosing the MSI row.");
+            } else {
+                self.ask(
+                    format!(
+                        "Uninstall '{}' from {} selected PC(s)? This may remove it for all users and can disrupt open work.",
+                        name, ips.len()
+                    ),
+                    move |app| {
+                        let targets = app.winrm_targets();
+                        app.bulk_on(ips, "Software uninstall", true, move |c, host| {
+                            ops::uninstall_msi_by_name(
+                                c,
+                                host,
+                                targets.get(host).map(String::as_str).unwrap_or(host),
+                                &name,
+                            )
+                        });
+                    },
+                );
+            }
+        }
 
         // Message
-        if self.show_msg {
+        if self.show_msg && !self.minimized_windows.contains("message") {
             let mut open = true;
             let mut send = false;
-            egui::Window::new("Send Message").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            egui::Window::new("Send Message").title_bar(false).collapsible(false).resizable(false).show(ctx, |ui| {
+                let (minimize, close) = dialog_titlebar(ui, "Send Message");
+                if minimize { self.minimized_windows.insert("message".into()); }
+                if close { open = false; }
                 ui.label(format!("To {} selected host(s)", self.selected.len()));
                 ui.add(egui::TextEdit::multiline(&mut self.msg_text).desired_rows(4).desired_width(380.0));
                 ui.checkbox(&mut self.msg_custom_title, "Use a custom title instead of Windows' own \"Message from <you> <time>\"");
@@ -1911,15 +4389,25 @@ impl App {
         }
 
         // Restart / Shutdown
-        if let Some(restart) = self.power_kind {
+        if let Some(restart) = self
+            .power_kind
+            .filter(|_| !self.minimized_windows.contains("power"))
+        {
             let mut open = true;
             let mut go = false;
             let title = if restart { "Restart" } else { "Shutdown" };
             egui::Window::new(title)
-                .open(&mut open)
+                .title_bar(false)
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
+                    let (minimize, close) = dialog_titlebar(ui, title);
+                    if minimize {
+                        self.minimized_windows.insert("power".into());
+                    }
+                    if close {
+                        open = false;
+                    }
                     ui.label(format!(
                         "{} {} selected host(s)",
                         title,
@@ -1976,10 +4464,13 @@ impl App {
         }
 
         // PowerShell
-        if self.show_ps {
+        if self.show_ps && !self.minimized_windows.contains("powershell") {
             let mut open = true;
             let mut run = false;
-            egui::Window::new("Remote PowerShell").open(&mut open).collapsible(false).default_width(520.0).show(ctx, |ui| {
+            egui::Window::new("Remote PowerShell").title_bar(false).collapsible(false).default_width(520.0).show(ctx, |ui| {
+                let (minimize, close) = dialog_titlebar(ui, "Remote PowerShell");
+                if minimize { self.minimized_windows.insert("powershell".into()); }
+                if close { open = false; }
                 ui.label(format!("Runs on {} selected host(s) over WinRM (needs port 5985 and TrustedHosts for IPs).", self.selected.len()));
                 ui.add(
                     egui::TextEdit::multiline(&mut self.ps_cmd)
@@ -2022,11 +4513,14 @@ impl App {
 
         // Services (sc.exe - Computer Management's service list/control, over the same
         // RPC/SMB session as everything else; not PowerShell, no scheduled task).
-        if self.show_svc {
+        if self.show_svc && !self.minimized_windows.contains("services") {
             let mut open = true;
             let mut list = false;
             let mut verb: Option<ops::ServiceVerb> = None;
-            egui::Window::new("Services").open(&mut open).collapsible(false).default_width(480.0).show(ctx, |ui| {
+            egui::Window::new("Services").title_bar(false).collapsible(false).default_width(480.0).show(ctx, |ui| {
+                let (minimize, close) = dialog_titlebar(ui, "Services");
+                if minimize { self.minimized_windows.insert("services".into()); }
+                if close { open = false; }
                 ui.label(format!("Runs on {} selected host(s).", self.selected.len()));
                 if ui.button("List services").clicked() {
                     list = true;
@@ -2062,9 +4556,17 @@ impl App {
                     self.log("Type the service's exact name first (see List services).");
                 } else {
                     let t = self.winrm_targets();
-                    self.bulk("Service control", true, move |c, ip| {
-                        let target = t.get(ip).cloned().unwrap_or_else(|| ip.to_string());
-                        ops::control_service(c, ip, &target, &name, v)
+                    let ips = self.selected_ips();
+                    let action = match v {
+                        ops::ServiceVerb::Start => "start",
+                        ops::ServiceVerb::Stop => "stop",
+                        ops::ServiceVerb::Restart => "restart",
+                    };
+                    self.ask(format!("{} service '{}' on {} selected host(s)? Stopping a service can interrupt users or dependent applications.", action, name, ips.len()), move |app| {
+                        app.bulk_on(ips, "Service control", true, move |c, ip| {
+                            let target = t.get(ip).cloned().unwrap_or_else(|| ip.to_string());
+                            ops::control_service(c, ip, &target, &name, v)
+                        });
                     });
                 }
             }
@@ -2077,16 +4579,22 @@ impl App {
         // Task Manager itself has no "connect to another computer" feature the way Event
         // Viewer and Computer Management do, so this is its closest real counterpart, same
         // RPC/SMB session as everything else - no PowerShell, no scheduled task).
-        if self.show_proc {
+        if self.show_proc && !self.minimized_windows.contains("processes") {
             let mut open = true;
             let mut list = false;
             let mut end = false;
             let mut end_row: Option<(String, String, String)> = None;
-            egui::Window::new("Processes").open(&mut open).collapsible(false).default_width(480.0).show(ctx, |ui| {
-                ui.label(format!("Runs on {} selected host(s). This is a snapshot, not a live view - click List again to refresh.", self.selected.len()));
-                if ui.button("List processes").clicked() {
-                    list = true;
-                }
+            egui::Window::new("Processes").title_bar(false).collapsible(false).default_width(480.0).show(ctx, |ui| {
+                let (minimize, close) = dialog_titlebar(ui, "Processes");
+                if minimize { self.minimized_windows.insert("processes".into()); }
+                if close { open = false; }
+                ui.label(format!("Runs on {} selected host(s). Snapshot from Windows Task List; refresh to check again.", self.selected.len()));
+                ui.horizontal(|ui| {
+                    if ui.button("Refresh processes").clicked() { list = true; }
+                    let unresponsive = self.process_rows.iter().filter(|(_, row)| row.status.eq_ignore_ascii_case("not responding")).count();
+                    ui.selectable_value(&mut self.proc_only_unresponsive, false, "All processes");
+                    ui.selectable_value(&mut self.proc_only_unresponsive, true, format!("Not Responding ({})", unresponsive));
+                });
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.label("PID or exact image name:");
@@ -2097,15 +4605,18 @@ impl App {
                 }
                 if !self.process_rows.is_empty() {
                     ui.separator();
-                    ui.label(RichText::new(format!("{} process(es) loaded", self.process_rows.len())).strong());
+                    let visible_count = self.process_rows.iter().filter(|(_, row)| !self.proc_only_unresponsive || row.status.eq_ignore_ascii_case("not responding")).count();
+                    ui.label(RichText::new(format!("{} shown · {} process(es) loaded", visible_count, self.process_rows.len())).strong());
                     egui::ScrollArea::vertical().max_height(330.0).show(ui, |ui| {
                         egui::Grid::new("process_rows").striped(true).spacing([10.0, 4.0]).show(ui, |ui| {
-                            for heading in ["Host", "PID", "Image", "Memory KB", ""] { ui.label(RichText::new(heading).strong()); }
+                            for heading in ["Host", "PID", "Image", "State", "Memory KB", ""] { ui.label(RichText::new(heading).strong()); }
                             ui.end_row();
                             for (host, row) in &self.process_rows {
+                                if self.proc_only_unresponsive && !row.status.eq_ignore_ascii_case("not responding") { continue; }
                                 ui.label(host);
                                 ui.label(RichText::new(&row.pid).monospace());
                                 ui.label(&row.name);
+                                ui.label(RichText::new(&row.status).color(if row.status.eq_ignore_ascii_case("not responding") { RED } else { GREEN }));
                                 ui.label(&row.mem_kb);
                                 if ui.small_button("End").clicked() {
                                     end_row = Some((host.clone(), row.pid.clone(), row.name.clone()));
@@ -2170,10 +4681,13 @@ impl App {
 
         // Event Log (wevtutil.exe - what Event Viewer's "Connect to Another Computer" wraps;
         // same reasoning as Services above - no PowerShell, no scheduled task).
-        if self.show_evtlog {
+        if self.show_evtlog && !self.minimized_windows.contains("eventlog") {
             let mut open = true;
             let mut fetch = false;
-            egui::Window::new("Event Log").open(&mut open).collapsible(false).default_width(480.0).show(ctx, |ui| {
+            egui::Window::new("Event Log").title_bar(false).collapsible(false).default_width(480.0).show(ctx, |ui| {
+                let (minimize, close) = dialog_titlebar(ui, "Event Log");
+                if minimize { self.minimized_windows.insert("eventlog".into()); }
+                if close { open = false; }
                 ui.label(format!("Reads the newest entries from {} selected host(s).", self.selected.len()));
                 ui.horizontal(|ui| {
                     ui.label("Log:");
@@ -2211,12 +4725,15 @@ impl App {
         }
 
         // Add IPs
-        if self.show_add {
+        if self.show_add && !self.minimized_windows.contains("addips") {
             let mut open = true;
             let mut add = false;
             let mut add_scan = false;
-            egui::Window::new("Add IPs (bulk)").open(&mut open).collapsible(false).default_width(420.0).show(ctx, |ui| {
-                ui.label("One per line or comma separated. Supports 192.168.1.20, 10.0.0.5-40, 192.168.1.0/24");
+            egui::Window::new("Add IPs (bulk)").title_bar(false).collapsible(false).default_width(420.0).show(ctx, |ui| {
+                let (minimize, close) = dialog_titlebar(ui, "Add IPs (bulk)");
+                if minimize { self.minimized_windows.insert("addips".into()); }
+                if close { open = false; }
+                ui.label("One per line or comma separated. Supports 192.0.2.20, 10.0.0.5-40, 192.0.2.0/24");
                 ui.add(egui::TextEdit::multiline(&mut self.add_text).desired_rows(8).desired_width(f32::INFINITY));
                 ui.horizontal(|ui| {
                     if ui.button("Add").clicked() {
@@ -2252,12 +4769,21 @@ impl App {
 
         // Results window
         let mut uninstall_choice: Option<(String, String, String)> = None;
-        if self.show_results {
+        if self.show_results && !self.minimized_windows.contains("results") {
             let mut open = true;
             egui::Window::new(format!("Results - {}", self.results_title))
-                .open(&mut open)
+                .title_bar(false)
+                .default_pos([520.0, 155.0])
                 .default_size([720.0, 460.0])
                 .show(ctx, |ui| {
+                    let (minimize, close) =
+                        dialog_titlebar(ui, &format!("Results - {}", self.results_title));
+                    if minimize {
+                        self.minimized_windows.insert("results".into());
+                    }
+                    if close {
+                        open = false;
+                    }
                     ui.horizontal(|ui| {
                         ui.label(format!("{} result(s)", self.results.len()));
                         if ui.small_button("Copy all").clicked() {
@@ -2324,11 +4850,17 @@ impl App {
         }
 
         // Device details
-        if let Some(ip) = self.details {
+        if let Some(ip) = self
+            .details
+            .filter(|_| !self.minimized_windows.contains("device"))
+        {
             let mut open = true;
             let dev = self.devices.get(&u32::from(ip)).cloned();
             let mut apply_name = false;
-            egui::Window::new(format!("Device {}", ip)).open(&mut open).collapsible(false).show(ctx, |ui| {
+            egui::Window::new(format!("Device {}", ip)).title_bar(false).collapsible(false).show(ctx, |ui| {
+                let (minimize, close) = dialog_titlebar(ui, &format!("Device {}", ip));
+                if minimize { self.minimized_windows.insert("device".into()); }
+                if close { open = false; }
                 if let Some(d) = dev {
                     egui::Grid::new("detailgrid").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
                         let mut row = |k: &str, v: String| {
@@ -2421,10 +4953,19 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain();
-        self.ui_top(ctx);
-        self.ui_bottom(ctx);
-        self.ui_left(ctx);
-        self.ui_center(ctx);
-        self.dialogs(ctx);
+        ui::render(self, ctx);
+    }
+}
+
+#[cfg(test)]
+mod monitor_tests {
+    use super::inventory_status_message;
+    #[test]
+    fn app_inventory_error_is_shortened_for_the_command_window() {
+        let status = inventory_status_message(
+            "5 application(s), partial list",
+            Some("Target-local completion failed: domain isn't available (os error 1311)"),
+        );
+        assert!(status.unwrap().contains("domain controller (error 1311)"));
     }
 }

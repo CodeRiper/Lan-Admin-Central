@@ -72,15 +72,63 @@ pub struct Creds {
     pub pass: String,
 }
 
+#[cfg(test)]
+mod credential_tests {
+    use super::Creds;
+
+    #[test]
+    fn credentials_accept_separate_or_qualified_username() {
+        let separate = Creds {
+            domain: "DOMAIN".into(),
+            user: "akira".into(),
+            pass: String::new(),
+        };
+        assert_eq!(separate.auth_parts(), ("DOMAIN".into(), "akira".into()));
+        assert_eq!(separate.qualified(), "DOMAIN\\akira");
+
+        let qualified = Creds {
+            domain: "DOMAIN".into(),
+            user: "DOMAIN\\akira".into(),
+            pass: String::new(),
+        };
+        assert_eq!(qualified.auth_parts(), ("DOMAIN".into(), "akira".into()));
+        assert_eq!(qualified.qualified(), "DOMAIN\\akira");
+    }
+
+    #[test]
+    fn workgroup_credentials_use_the_target_computer_as_domain() {
+        let workgroup = Creds {
+            domain: "DEMO-PC".into(),
+            user: "admin".into(),
+            pass: String::new(),
+        };
+        assert_eq!(workgroup.qualified(), "DEMO-PC\\admin");
+    }
+}
+
 impl Creds {
     pub fn is_set(&self) -> bool {
         !self.user.trim().is_empty()
     }
+
+    /// Return the account components Windows expects. Accept either a username by
+    /// itself with the Domain/PC field filled, or DOMAIN\\username in the user field.
+    pub fn auth_parts(&self) -> (String, String) {
+        let input_user = self.user.trim();
+        if let Some((domain, user)) = input_user.rsplit_once('\\') {
+            if !domain.trim().is_empty() && !user.trim().is_empty() {
+                return (domain.trim().to_string(), user.trim().to_string());
+            }
+        }
+        (self.domain.trim().to_string(), input_user.to_string())
+    }
+
     pub fn qualified(&self) -> String {
-        if self.domain.trim().is_empty() {
-            self.user.trim().to_string()
+        let (domain, user) = self.auth_parts();
+        if domain.is_empty() {
+            user
         } else {
-            format!("{}\\{}", self.domain.trim(), self.user.trim())
+            format!("{}\\{}", domain, user)
         }
     }
 }
@@ -113,6 +161,9 @@ pub struct ProcessInfo {
     pub pid: String,
     pub name: String,
     pub mem_kb: String,
+    /// Windows tasklist /v status (for example "Running" or "Not Responding").
+    /// Other platforms report "Unknown" because that signal is Windows-specific.
+    pub status: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -174,12 +225,23 @@ pub enum Event {
     Progress(usize, usize),
     ScanDone,
     Result(ActionResult),
+    /// Result associated with a cancellable bulk-action queue.
+    BulkResult(u64, ActionResult),
     Log(String),
     /// ARP-cache entries gathered after a scan (finds hosts that ignore ping/ports).
     Arp(Vec<(Ipv4Addr, String)>),
     /// Who this app is running as (shown in the header).
     Identity(String),
     BulkDone(u64),
+    Metrics {
+        ip: String,
+        result: Result<crate::collect::Metrics, String>,
+    },
+    AuditCollected {
+        ip: String,
+        rows: Vec<crate::store::StoredEvent>,
+        health: Vec<crate::store::Health>,
+    },
 }
 
 /// Sender that also wakes the UI so events show up immediately.

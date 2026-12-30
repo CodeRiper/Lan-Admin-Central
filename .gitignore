@@ -2,6 +2,9 @@
 /target/
 /target-*/
 **/target/
+/dist/
+/.git-sha256-backup/
+/Picture/
 **/target-*/
 
 # Local data and diagnostics

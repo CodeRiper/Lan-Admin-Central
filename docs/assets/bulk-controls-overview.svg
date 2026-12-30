@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="760" viewBox="0 0 1280 760" role="img" aria-labelledby="title desc">
+  <title id="title">LAN Admin Central bulk controls overview</title>
+  <desc id="desc">An illustrative workflow diagram showing selected endpoints, bulk app commands, software deployment, and per-host results. Demo-only values.</desc>
+  <defs>
+    <linearGradient id="bg" x2="1" y2="1"><stop stop-color="#091321"/><stop offset="1" stop-color="#0e1b2c"/></linearGradient>
+    <linearGradient id="cyan" x2="1"><stop stop-color="#2bc8e1"/><stop offset="1" stop-color="#50e0d0"/></linearGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="150%"><feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#020814" flood-opacity=".38"/></filter>
+  </defs>
+  <rect width="1280" height="760" rx="28" fill="url(#bg)"/>
+  <circle cx="1120" cy="100" r="170" fill="#14445a" opacity=".18"/><circle cx="130" cy="650" r="200" fill="#173d50" opacity=".16"/>
+  <g font-family="Segoe UI, Inter, Arial, sans-serif">
+    <text x="56" y="58" fill="#67d9ea" font-size="14" letter-spacing="2.4">LAN ADMIN CENTRAL · v0.5.9</text>
+    <text x="56" y="111" fill="#edf5ff" font-size="34" font-weight="650">Bulk app &amp; software controls</text>
+    <text x="56" y="145" fill="#93a8c4" font-size="16">One selected endpoint set · reviewed per-host outcomes · demo values only</text>
+    <rect x="56" y="184" width="1168" height="92" rx="18" fill="#11243a" stroke="#29415d" filter="url(#shadow)"/>
+    <text x="82" y="217" fill="#93a8c4" font-size="13" letter-spacing="1.2">TARGET SET</text>
+    <text x="82" y="250" fill="#edf5ff" font-size="21" font-weight="600">8 selected workstations</text>
+    <g transform="translate(840 207)"><rect width="132" height="38" rx="19" fill="#153b42" stroke="#276a71"/><circle cx="19" cy="19" r="5" fill="#3fdb91"/><text x="35" y="24" fill="#8fe7d1" font-size="14">6 online</text></g>
+    <g transform="translate(986 207)"><rect width="160" height="38" rx="19" fill="#282f43" stroke="#46516c"/><circle cx="19" cy="19" r="5" fill="#f5bc4a"/><text x="35" y="24" fill="#d5dced" font-size="14">2 unavailable</text></g>
+    <rect x="56" y="304" width="565" height="378" rx="20" fill="#101d30" stroke="#263c59" filter="url(#shadow)"/>
+    <rect x="645" y="304" width="579" height="378" rx="20" fill="#101d30" stroke="#263c59" filter="url(#shadow)"/>
+    <g transform="translate(84 337)"><circle cx="14" cy="14" r="14" fill="#123e4b"/><path d="M9 14h10M14 9v10" stroke="#55d9e8" stroke-width="2" stroke-linecap="round"/><text x="42" y="20" fill="#edf5ff" font-size="22" font-weight="600">Apps &amp; commands</text></g>
+    <text x="84" y="393" fill="#91a6c2" font-size="15">Choose one action, then review the endpoint count.</text>
+    <rect x="84" y="420" width="509" height="66" rx="13" fill="#14263c" stroke="#2b4562"/>
+    <rect x="100" y="435" width="38" height="38" rx="11" fill="#173e4a"/><path d="M115 446v16m-7-8h14" stroke="#52d8e8" stroke-width="2" stroke-linecap="round"/>
+    <text x="153" y="447" fill="#e7effb" font-size="16" font-weight="600">Open app by name</text><text x="153" y="470" fill="#90a6c2" font-size="13">Notepad · selected targets</text>
+    <rect x="84" y="500" width="509" height="66" rx="13" fill="#14263c" stroke="#2b4562"/>
+    <rect x="100" y="515" width="38" height="38" rx="11" fill="#173e4a"/><path d="M109 534h20" stroke="#52d8e8" stroke-width="2" stroke-linecap="round"/><path d="m121 528 7 6-7 6" fill="none" stroke="#52d8e8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="153" y="527" fill="#e7effb" font-size="16" font-weight="600">Open URL or search</text><text x="153" y="550" fill="#90a6c2" font-size="13">Supported browser · signed-in session needed</text>
+    <rect x="84" y="582" width="509" height="60" rx="13" fill="#132c3a" stroke="#235568"/>
+    <text x="104" y="608" fill="#56dbea" font-size="14" font-weight="600">CONFIRM</text><text x="104" y="628" fill="#d0deef" font-size="14">Open Notepad on 8 endpoints?</text>
+    <g transform="translate(674 337)"><circle cx="14" cy="14" r="14" fill="#123e4b"/><path d="M9 18h10M10 14h8M11 10h6" stroke="#55d9e8" stroke-width="2" stroke-linecap="round"/><text x="42" y="20" fill="#edf5ff" font-size="22" font-weight="600">Software Management</text></g>
+    <text x="674" y="393" fill="#91a6c2" font-size="15">Inventory, deploy, or request MSI removal.</text>
+    <rect x="674" y="420" width="521" height="58" rx="13" fill="#14263c" stroke="#2b4562"/>
+    <text x="696" y="444" fill="#e7effb" font-size="15" font-weight="600">Installed software inventory</text><text x="696" y="465" fill="#90a6c2" font-size="13">Scan selected PCs · per-host results</text>
+    <rect x="674" y="491" width="521" height="58" rx="13" fill="#14263c" stroke="#2b4562"/>
+    <text x="696" y="515" fill="#e7effb" font-size="15" font-weight="600">Package deployment</text><text x="696" y="536" fill="#90a6c2" font-size="13">MSI or vendor EXE · selected PCs</text>
+    <rect x="674" y="562" width="521" height="58" rx="13" fill="#14263c" stroke="#2b4562"/>
+    <text x="696" y="586" fill="#e7effb" font-size="15" font-weight="600">Uninstall selected MSI</text><text x="696" y="607" fill="#90a6c2" font-size="13">Chosen application · host-by-host completion</text>
+    <text x="674" y="652" fill="#68d9c4" font-size="13">Each endpoint reports success or its own failure reason.</text>
+    <rect x="56" y="706" width="1168" height="1" fill="#263c59"/><text x="56" y="735" fill="#768ca9" font-size="13">Illustrative workflow, not an app screenshot. Visible launches and remote installs depend on target configuration and permissions.</text>
+  </g>
+</svg>
