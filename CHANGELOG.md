@@ -1,15 +1,22 @@
 # Changelog
 
-## v0.5.9 — Bulk app and software controls
+## v0.5.10 — LAN Admin identity and documentation
 
-- Quick Command can apply supported app open/close, browser URL/search, and text actions to the selected endpoints in parallel. A target-count confirmation appears before bulk actions, and results remain per host.
-- Installed app entries add **Open all** and **Close all** controls for the selected endpoint set.
-- Software Management can scan installed software on selected Windows PCs, deploy an MSI or vendor EXE to selected PCs, and request uninstall of a selected MSI application across selected PCs.
-- Existing confirmation prompts and action reporting remain in place.
+- Renamed the visible product from LAN Admin Central to **LAN Admin** across the Windows app, website, screenshots, and documentation.
+- Replaced the old logo with one shared four-port network hub mark in the app and website.
+- Added four sanitized captures supplied by Akash: activity log, network map, Live Monitor, and Remote Action Center. Private endpoint and operator values are hidden or replaced with documentation-only demo values.
+- Added a version comparison explaining the application changes introduced in v0.5.9.
+
+## v0.5.9 — Apps and software management
+
+- Quick Command applies supported app open/close, browser URL/search, and text actions to the selected endpoints in parallel. It confirms the target count and reports results per host.
+- Installed app entries include **Open all** and **Close all** for the selected endpoint set.
+- Software Management scans selected Windows PCs, deploys MSI or vendor EXE packages, and requests uninstall of a selected MSI application across selected PCs.
+- Existing confirmation prompts and per-host action reporting remain.
 
 ### Operational notes
 
-- Installed application inventory in Quick Command is still collected from one host at a time. Software Management has the selected-host inventory flow for uninstall.
+- Quick Command's installed-app inventory is still collected from one host at a time. Software Management scans selected hosts for uninstall inventory.
 - A discovered host or successful SMB credential check does not establish permission for every operation.
 - Visible app launches require an interactive user session on the target. MSI and EXE operations require the target-side rights and management path needed by the package.
-- This release remains unsigned. Review the source and published SHA-256 before deployment.
+- Releases are unsigned. Review the source and published SHA-256 before deployment.

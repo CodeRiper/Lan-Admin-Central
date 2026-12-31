@@ -1,4 +1,4 @@
-/* LAN Admin Central — interactions. No libraries. All demo data is made up. */
+/* LAN Admin — interactions. No libraries. All demo data is made up. */
 (() => {
 const $ = (s, c = document) => c.querySelector(s);
 const $$ = (s, c = document) => [...c.querySelectorAll(s)];
