@@ -114,6 +114,25 @@ pub fn failure_reason(status: &str, sub: &str) -> String {
         other => format!("Failed ({other})"),
     }
 }
+
+/// Event IDs are only unique per provider, so classification must check both.
+pub fn provider_ok(e: &WinEvent) -> bool {
+    let p = e.provider.to_ascii_lowercase();
+    let application = e.channel.eq_ignore_ascii_case("application");
+    let system = e.channel.eq_ignore_ascii_case("system");
+    match e.event_id {
+        1000 if application => p == "application error",
+        1002 if application => p == "application hang",
+        1026 if application => p == ".net runtime",
+        1033 | 1034 | 11707 | 11724 if application => p == "msiinstaller",
+        7 | 51 | 153 if system => p == "disk",
+        55 if system => p.ends_with("ntfs"),
+        6008 if system => p == "eventlog",
+        1074 if system => p == "user32",
+        7031 | 7034 | 7045 if system => p == "service control manager",
+        _ => true,
+    }
+}
 fn is_system_account(user: &str) -> bool {
     user.ends_with('$')
         || [
@@ -127,6 +146,9 @@ fn is_system_account(user: &str) -> bool {
         || user.starts_with("UMFD-")
 }
 pub fn classify(e: &WinEvent) -> Option<Incident> {
+    if !provider_ok(e) {
+        return None;
+    }
     let channel = e.channel.to_ascii_lowercase();
     let provider = e.provider.to_ascii_lowercase();
     let target = e.get("TargetUserName").to_string();
@@ -144,7 +166,7 @@ pub fn classify(e: &WinEvent) -> Option<Incident> {
     match (channel.as_str(), e.event_id) {
         ("security", 4624) => {
             let kind = e.get("LogonType");
-            if is_system_account(&target) || !["2", "3", "7", "10", "11"].contains(&kind) {
+            if is_system_account(&target) || !["2", "7", "10", "11"].contains(&kind) {
                 return None;
             }
             make(
@@ -406,7 +428,7 @@ const fn source(channel: &'static str, ids: &'static [u32]) -> Source {
     }
 }
 pub const SOURCES:&[Source]=&[
-    Source{channel:"Security",ids:&[4624],extra:" and EventData[Data[@Name='LogonType']='2' or Data[@Name='LogonType']='3' or Data[@Name='LogonType']='7' or Data[@Name='LogonType']='10' or Data[@Name='LogonType']='11']"},
+    Source{channel:"Security",ids:&[4624],extra:" and EventData[Data[@Name='LogonType']='2' or Data[@Name='LogonType']='7' or Data[@Name='LogonType']='10' or Data[@Name='LogonType']='11']"},
     source("Security",&[4625,4634,4647,4648,4778,4779,4800,4801,4740]),
     source("Security",&[1102,4720,4722,4723,4724,4725,4726,4732,4733,4697]),
     source("Security",&[5140,5142,5144,5145,6416,4663]),
@@ -473,5 +495,28 @@ mod tests {
         assert!(args[3].contains("EventID=4625"));
         assert!(args.iter().any(|a| a == "/f:xml"));
         assert!(args.iter().all(|a| a.len() < 1024));
+    }
+
+    #[test]
+    fn provider_specific_ids_do_not_create_wrong_incidents() {
+        let xml = |channel: &str, provider: &str, id: u32| {
+            format!(
+                "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='{provider}'/><EventID>{id}</EventID><EventRecordID>1</EventRecordID><TimeCreated SystemTime='2026-01-01T12:00:00.000Z'/><Channel>{channel}</Channel></System></Event>"
+            )
+        };
+        for (channel, provider, id) in [
+            ("Application", "Microsoft-Windows-Security-SPP", 1033),
+            ("System", "Microsoft-Windows-Kernel-Processor-Power", 55),
+            ("System", "Microsoft-Windows-Kernel-Boot", 153),
+        ] {
+            assert!(classify(&parse_events(&xml(channel, provider, id))[0]).is_none());
+        }
+        assert!(classify(&parse_events(&xml("System", "Microsoft-Windows-Ntfs", 55))[0]).is_some());
+    }
+
+    #[test]
+    fn successful_network_logon_is_not_a_user_login() {
+        let xml = r#"<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-Security-Auditing'/><EventID>4624</EventID><EventRecordID>1</EventRecordID><TimeCreated SystemTime='2026-01-01T12:00:00.000Z'/><Channel>Security</Channel></System><EventData><Data Name='TargetUserName'>admin</Data><Data Name='LogonType'>3</Data></EventData></Event>"#;
+        assert!(classify(&parse_events(xml)[0]).is_none());
     }
 }

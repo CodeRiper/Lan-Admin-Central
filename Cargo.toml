@@ -1,13 +1,13 @@
 [package]
-name = "lan-admin-central"
-version = "0.5.9"
+name = "lan-admin"
+version = "0.5.11"
 edition = "2021"
 rust-version = "1.75"
 
 [workspace]
 
 [[bin]]
-name = "lan-admin-central"
+name = "lan-admin"
 path = "main.rs"
 
 

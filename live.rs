@@ -1,3 +1,4 @@
+use crate::activity::Sample;
 use crate::collect::Metrics;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -12,7 +13,7 @@ pub struct HostLive {
     pub updated: Option<Instant>,
     pub error: Option<String>,
     pub in_flight: bool,
-    pub history: VecDeque<(Option<f32>, Option<f32>)>,
+    pub history: VecDeque<Sample>,
     next_due: Option<Instant>,
     failures: u32,
 }
@@ -48,7 +49,7 @@ impl LiveMonitor {
         host.in_flight = false;
         match result {
             Ok(metrics) => {
-                host.history.push_back((metrics.cpu, metrics.mem_percent()));
+                host.history.push_back(Sample::of(&metrics));
                 if host.history.len() > HISTORY {
                     host.history.pop_front();
                 }
@@ -101,6 +102,7 @@ mod tests {
             nics: Vec::new(),
             processes: Vec::new(),
             errors: Vec::new(),
+            info: None,
         };
         monitor.complete("x", Ok(sample), now);
         monitor.complete("x", Err("denied".into()), now);

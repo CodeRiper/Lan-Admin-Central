@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.5.11 — Live Monitor and Log Analysis
+
+- Added Working, Idle, Under strain, Measuring, Old data, and Cannot connect endpoint states to the read-only Live Monitor.
+- Added signed-in, screen-locked, and no-user presence details, endpoint facts, volume usage, adapter data, charts, and process controls.
+- Rebuilt Endpoint Monitoring around Activity, Applications, Users, and Collection health views with filters, grouping, a resizable details panel, inferred-user labels, and filtered CSV export.
+- Corrected provider-sensitive Windows event classification and excluded successful network logons from interactive sign-in counts.
+
 ## v0.5.10 — LAN Admin identity and documentation
 
 - Renamed the visible product from LAN Admin Central to **LAN Admin** across the Windows app, website, screenshots, and documentation.

@@ -1,16 +1,21 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod activity;
 mod collect;
+mod event_ui;
+mod event_view;
 mod events;
 mod fetch;
 mod live;
-mod live_ui;
+mod live_cards;
 mod model;
 mod ops;
+mod reclassify;
 mod store;
 mod ui;
 
 use eframe::egui::{self, Color32, RichText};
+use egui_extras::{Column, TableBuilder};
 use model::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::Ipv4Addr;
@@ -140,17 +145,13 @@ struct App {
     live_detail_tab: String,
     live_process_filter: String,
     live_process_sort: String,
+    live_fleet_filter: String,
+    live_fleet_sort: String,
     audit_rows: Vec<store::StoredEvent>,
     audit_health: Vec<store::Health>,
+    event_page: event_ui::EventPage,
     audit_in_flight: HashSet<String>,
     audit_host_due: HashMap<String, Instant>,
-    audit_filter: String,
-    audit_category: String,
-    audit_view: String,
-    audit_user_filter: String,
-    audit_app_filter: String,
-    audit_time_range: String,
-    audit_selected_key: Option<(String, String, u64, String)>,
 
     creds: Creds,
     host_creds: HashMap<String, Creds>,
@@ -231,7 +232,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "LAN Admin Central",
+        "LAN Admin",
         options,
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
     )
@@ -306,7 +307,16 @@ fn local_event_time(utc: &str) -> String {
 }
 
 fn csv_cell(value: &str) -> String {
-    format!("\"{}\"", value.replace('"', "\"\""))
+    let escaped = value.replace('"', "\"\"");
+    let safe = if matches!(
+        value.chars().next(),
+        Some('=' | '+' | '-' | '@' | '\t' | '\r')
+    ) {
+        format!("'{}", escaped)
+    } else {
+        escaped
+    };
+    format!("\"{}\"", safe)
 }
 
 fn inventory_status_message(message: &str, hint: Option<&str>) -> Option<String> {
@@ -367,17 +377,13 @@ impl App {
             live_detail_tab: "Overview".into(),
             live_process_filter: String::new(),
             live_process_sort: "CPU".into(),
+            live_fleet_filter: String::new(),
+            live_fleet_sort: "Name".into(),
             audit_rows: Vec::new(),
             audit_health: Vec::new(),
+            event_page: event_ui::EventPage::default(),
             audit_in_flight: HashSet::new(),
             audit_host_due: HashMap::new(),
-            audit_filter: String::new(),
-            audit_category: "All".into(),
-            audit_view: "Timeline".into(),
-            audit_user_filter: String::new(),
-            audit_app_filter: String::new(),
-            audit_time_range: "24 hours".into(),
-            audit_selected_key: None,
             creds: Creds::default(),
             host_creds: HashMap::new(),
             cred_edit: Creds::default(),
@@ -438,8 +444,9 @@ impl App {
             show_log: false,
             minimized_windows: HashSet::new(),
         };
-        if let Ok(db) = open_monitor_db() {
+        if let Ok(mut db) = open_monitor_db() {
             let _ = store::migrate(&db);
+            let _ = reclassify::reclassify_once(&mut db);
             let tx = app.tx.clone();
             std::thread::spawn(move || {
                 let (rows, health) = read_audit_store();
@@ -764,7 +771,7 @@ impl App {
         }
     }
 
-    // ---------------- bulk actions ----------------
+    // ---------------- multi-device actions ----------------
 
     fn bulk<F>(&mut self, label: &str, panel: bool, f: F)
     where
@@ -941,8 +948,18 @@ impl App {
                     if !ip.is_empty() {
                         self.audit_in_flight.remove(&ip);
                     }
+                    let data_changed =
+                        self.audit_rows.len() != rows.len()
+                            || self.audit_rows.first().map(|e| {
+                                (&e.host, &e.channel, e.record_id, &e.time_utc, &e.category)
+                            }) != rows.first().map(|e| {
+                                (&e.host, &e.channel, e.record_id, &e.time_utc, &e.category)
+                            });
                     self.audit_rows = rows;
                     self.audit_health = health;
+                    if data_changed {
+                        self.event_page.set_data(&self.audit_rows);
+                    }
                 }
                 Event::Arp(list) => {
                     let mut found = 0;
@@ -1194,7 +1211,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui::icons::paint(ui, ui::icons::Icon::Network, TEAL, 25.0);
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("LAN Admin Central").size(17.0).strong());
+                    ui.label(RichText::new("LAN Admin").size(17.0).strong());
                     ui.label(
                         RichText::new("ENDPOINT OPERATIONS")
                             .size(9.0)
@@ -2120,6 +2137,21 @@ impl App {
 
     fn ui_endpoint_monitoring(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         self.tick_audit(ctx);
+        let action = self
+            .event_page
+            .show(ui, &self.audit_rows, &self.audit_health);
+        if action.load_older {
+            self.load_older_audit();
+        }
+        if action.export {
+            self.export_event_page_csv();
+        }
+        ctx.request_repaint_after(Duration::from_secs(2));
+    }
+
+    #[cfg(any())]
+    fn ui_endpoint_monitoring_legacy(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        self.tick_audit(ctx);
         ui.label(
             RichText::new("ENDPOINT MONITORING")
                 .small()
@@ -2428,7 +2460,7 @@ impl App {
                         ui.collapsing("Raw event XML", |ui| { ui.add(egui::TextEdit::multiline(&mut e.raw_xml.as_str()).desired_rows(18).code_editor()); if ui.button("Copy raw XML").clicked() { ui.output_mut(|o| o.copied_text = e.raw_xml.clone()); } });
                     } else { ui.weak("Select an event to inspect the full record."); }
                     ui.separator(); ui.heading("Collection setup help");
-                    ui.add(egui::Label::new("These commands are shown for an administrator to review and apply through approved policy. LAN Admin Central only copies them; it never changes target firewall or audit policy.").wrap());
+                    ui.add(egui::Label::new("These commands are shown for an administrator to review and apply through approved policy. LAN Admin only copies them; it never changes target firewall or audit policy.").wrap());
                     for (caption, command) in [("Copy Remote Event Log firewall rule", "netsh advfirewall firewall set rule group=\"Remote Event Log Management\" new enable=yes"), ("Copy audit policy examples", "auditpol /set /subcategory:\"Logon\" /success:enable /failure:enable\r\nauditpol /set /subcategory:\"Logoff\" /success:enable\r\nauditpol /set /subcategory:\"Other Logon/Logoff Events\" /success:enable /failure:enable\r\nauditpol /set /subcategory:\"User Account Management\" /success:enable /failure:enable\r\nauditpol /set /subcategory:\"Plug and Play Events\" /success:enable\r\nauditpol /set /subcategory:\"File Share\" /success:enable /failure:enable\r\nauditpol /set /subcategory:\"Removable Storage\" /success:enable /failure:enable") ] { if ui.add_sized([ui.available_width(), 30.0], egui::Button::new(caption).wrap()).clicked() { ui.output_mut(|o| o.copied_text = command.into()); } }
                     ui.add(egui::Label::new("Limits: events cannot recover records written before auditing was enabled or after a log was overwritten. Windows event logs do not provide copied-byte counts or visited websites. USB, file access, and lock/unlock events require matching audit policy and can generate substantial volume.").wrap());
                     ui.add(egui::Label::new("A domain password failure or lockout may exist only on a domain controller (for example 4771/4776/4740). This page queries endpoint logs only; controller collection needs an explicitly configured controller target.").wrap());
@@ -2441,7 +2473,8 @@ impl App {
         ctx.request_repaint_after(Duration::from_secs(2));
     }
 
-    fn export_audit_csv(&mut self) {
+    #[cfg(any())]
+    fn export_audit_csv_legacy(&mut self) {
         let Some(path) = rfd::FileDialog::new()
             .set_file_name("endpoint-events.csv")
             .add_filter("CSV", &["csv"])
@@ -2465,6 +2498,50 @@ impl App {
                 &e.user,
                 &e.app,
                 &e.detail,
+            ];
+            out.push_str(
+                &fields
+                    .iter()
+                    .map(|v| csv_cell(v))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+            out.push_str("\r\n");
+        }
+        if let Err(err) = std::fs::write(path, out) {
+            self.log(format!("CSV export failed: {err}"));
+        }
+    }
+
+    fn export_event_page_csv(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name("endpoint-events.csv")
+            .add_filter("CSV", &["csv"])
+            .save_file()
+        else {
+            return;
+        };
+        let mut out = String::from(
+            "host,channel,record_id,time_utc,event_id,category,severity,title,user,app,detail,user_source\r\n",
+        );
+        for index in self.event_page.filtered() {
+            let Some(e) = self.audit_rows.get(index) else {
+                continue;
+            };
+            let source = self.event_page.user_source_for(index);
+            let fields = [
+                e.host.clone(),
+                e.channel.clone(),
+                e.record_id.to_string(),
+                e.time_utc.clone(),
+                e.event_id.to_string(),
+                e.category.clone(),
+                e.severity.to_string(),
+                e.title.clone(),
+                e.user.clone(),
+                e.app.clone(),
+                e.detail.clone(),
+                source.to_string(),
             ];
             out.push_str(
                 &fields
@@ -2633,6 +2710,459 @@ impl App {
     }
 
     fn ui_live_monitor(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let mut end_choice: Option<(String, String)> = None;
+        let selected = self.selected_ips();
+        let names = self.winrm_targets();
+        let mut endpoints: Vec<(String, String)> = selected
+            .iter()
+            .filter_map(|ip| {
+                let addr = ip.parse::<Ipv4Addr>().ok()?;
+                let device = self.devices.get(&u32::from(addr))?;
+                let name = names
+                    .get(ip)
+                    .cloned()
+                    .or_else(|| device.hostname.clone())
+                    .unwrap_or_else(|| "Name unavailable".into());
+                Some((ip.clone(), name))
+            })
+            .collect();
+        let mut status_by_ip = HashMap::new();
+        let mut locked_ips = HashSet::new();
+        for (ip, _) in &endpoints {
+            status_by_ip.insert(ip.clone(), live_cards::status(self.live.hosts.get(ip)).0);
+            if self
+                .live
+                .hosts
+                .get(ip)
+                .and_then(|h| h.last.as_ref())
+                .and_then(|m| m.info.as_ref())
+                .is_some_and(|i| i.sessions.iter().any(|s| s.locked))
+            {
+                locked_ips.insert(ip.clone());
+            }
+        }
+        let (all_count, working_count, idle_count, strained_count, locked_count, cannot_count) = {
+            let count = |predicate: &dyn Fn(&str) -> bool| {
+                endpoints.iter().filter(|(ip, _)| predicate(ip)).count()
+            };
+            (
+                endpoints.len(),
+                count(&|ip| status_by_ip.get(ip) == Some(&"Working")),
+                count(&|ip| status_by_ip.get(ip) == Some(&"Idle")),
+                count(&|ip| status_by_ip.get(ip) == Some(&"Under strain")),
+                count(&|ip| locked_ips.contains(ip)),
+                count(&|ip| status_by_ip.get(ip) == Some(&"Cannot connect")),
+            )
+        };
+        ui.label(RichText::new("LIVE MONITOR").small().strong().color(TEAL));
+        ui.heading(RichText::new("Endpoint activity").size(24.0).strong());
+        ui.label(RichText::new("Working and Idle describe recent resource use. They do not indicate whether a person is away from the keyboard.").color(GREY));
+        self.ui_endpoint_picker(ui, "live-monitor-targets");
+        ui.horizontal_wrapped(|ui| {
+            for label in [
+                "All",
+                "Working",
+                "Idle",
+                "Under strain",
+                "Screen locked",
+                "Cannot connect",
+            ] {
+                let count = match label {
+                    "Working" => working_count,
+                    "Idle" => idle_count,
+                    "Under strain" => strained_count,
+                    "Screen locked" => locked_count,
+                    "Cannot connect" => cannot_count,
+                    _ => all_count,
+                };
+                if ui
+                    .selectable_label(
+                        self.live_fleet_filter == label
+                            || (label == "All" && self.live_fleet_filter.is_empty()),
+                        format!("{} ({})", label, count),
+                    )
+                    .clicked()
+                {
+                    self.live_fleet_filter = if label == "All" {
+                        String::new()
+                    } else {
+                        label.into()
+                    };
+                }
+            }
+            ui.separator();
+            ui.add(
+                egui::TextEdit::singleline(&mut self.live_fleet_filter)
+                    .desired_width(220.0)
+                    .hint_text("Search name or IP"),
+            );
+            egui::ComboBox::from_label("Sort by")
+                .selected_text(&self.live_fleet_sort)
+                .show_ui(ui, |ui| {
+                    for sort in ["Name", "CPU", "Memory", "Status"] {
+                        ui.selectable_value(&mut self.live_fleet_sort, sort.into(), sort);
+                    }
+                });
+            if ui.button("Retry selected").clicked() {
+                self.live.refresh_now(&selected);
+            }
+        });
+        let filter = self.live_fleet_filter.to_ascii_lowercase();
+        let selected_filter = [
+            "Working",
+            "Idle",
+            "Under strain",
+            "Screen locked",
+            "Cannot connect",
+        ]
+        .contains(&self.live_fleet_filter.as_str());
+        if !filter.is_empty() && !selected_filter {
+            endpoints.retain(|(ip, name)| {
+                ip.to_ascii_lowercase().contains(&filter)
+                    || name.to_ascii_lowercase().contains(&filter)
+            });
+        } else if selected_filter {
+            endpoints.retain(|(ip, _)| match self.live_fleet_filter.as_str() {
+                "Screen locked" => locked_ips.contains(ip),
+                label => status_by_ip.get(ip).copied() == Some(label),
+            });
+        }
+        endpoints.sort_by(|a, b| match self.live_fleet_sort.as_str() {
+            "CPU" => self
+                .live
+                .hosts
+                .get(&b.0)
+                .and_then(|h| h.last.as_ref())
+                .and_then(|m| m.cpu)
+                .unwrap_or(-1.0)
+                .total_cmp(
+                    &self
+                        .live
+                        .hosts
+                        .get(&a.0)
+                        .and_then(|h| h.last.as_ref())
+                        .and_then(|m| m.cpu)
+                        .unwrap_or(-1.0),
+                ),
+            "Memory" => self
+                .live
+                .hosts
+                .get(&b.0)
+                .and_then(|h| h.last.as_ref())
+                .and_then(|m| m.mem_percent())
+                .unwrap_or(-1.0)
+                .total_cmp(
+                    &self
+                        .live
+                        .hosts
+                        .get(&a.0)
+                        .and_then(|h| h.last.as_ref())
+                        .and_then(|m| m.mem_percent())
+                        .unwrap_or(-1.0),
+                ),
+            "Status" => status_by_ip.get(&a.0).cmp(&status_by_ip.get(&b.0)),
+            _ => a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()),
+        });
+        if self.live_detail.is_none() {
+            let manageable: Vec<String> = selected
+                .iter()
+                .filter(|ip| {
+                    self.devices.values().any(|d| {
+                        d.ip.to_string() == **ip
+                            && d.status == Status::Online
+                            && (d.open_ports.contains(&135) || d.open_ports.contains(&445))
+                    })
+                })
+                .cloned()
+                .collect();
+            let reporting = manageable
+                .iter()
+                .filter(|ip| self.live.hosts.get(*ip).is_some_and(|h| h.last.is_some()))
+                .count();
+            ui.columns(4, |columns| {
+                ui::theme::stat_card(
+                    &mut columns[0],
+                    "REPORTING",
+                    &reporting.to_string(),
+                    "Last good metrics",
+                    GREEN,
+                );
+                ui::theme::stat_card(
+                    &mut columns[1],
+                    "WORKING",
+                    &working_count.to_string(),
+                    "Recent resource activity",
+                    TEAL,
+                );
+                ui::theme::stat_card(
+                    &mut columns[2],
+                    "IDLE",
+                    &idle_count.to_string(),
+                    "Quiet endpoints",
+                    GREY,
+                );
+                ui::theme::stat_card(
+                    &mut columns[3],
+                    "CANNOT CONNECT",
+                    &cannot_count.to_string(),
+                    "No successful query",
+                    RED,
+                );
+            });
+            ui.add_space(8.0);
+            let per_row = (ui.available_width() / (live_cards::CARD_WIDTH + 10.0))
+                .floor()
+                .max(1.0) as usize;
+            for chunk in endpoints.chunks(per_row) {
+                ui.horizontal_top(|ui| {
+                    for (ip, name) in chunk {
+                        if live_cards::host_card(ui, name, ip, self.live.hosts.get(ip)) {
+                            self.live_detail = Some(ip.clone());
+                        }
+                    }
+                });
+            }
+            let unavailable: Vec<String> = selected
+                .iter()
+                .filter(|ip| !manageable.contains(ip))
+                .cloned()
+                .collect();
+            if !unavailable.is_empty() {
+                ui.add(egui::Label::new(RichText::new(format!("{} endpoint(s) cannot be queried because they are offline or have no management port available.", unavailable.len())).color(ORANGE)).wrap());
+            }
+            if endpoints.is_empty() {
+                ui::theme::card(ui, |card| {
+                    card.heading("No endpoints match");
+                    card.label("Choose endpoints in Network or change the Live Monitor filter.");
+                });
+            }
+            self.tick_live(ctx, &manageable);
+            return;
+        }
+
+        let ip = self.live_detail.clone().unwrap_or_default();
+        let host = self.live.hosts.get(&ip);
+        let Some(host) = host else {
+            ui.label("Waiting for the first metrics snapshot.");
+            self.live_detail = None;
+            return;
+        };
+        let data = host.last.as_ref();
+        let (badge, badge_color) = live_cards::status(Some(host));
+        ui.horizontal(|ui| {
+            if ui.button("Back to fleet").clicked() {
+                self.live_detail = None;
+            }
+            let name = self
+                .devices
+                .values()
+                .find(|d| d.ip.to_string() == ip)
+                .and_then(|d| d.hostname.as_deref())
+                .unwrap_or(&ip);
+            ui.heading(name);
+            live_cards::pill(ui, badge, badge_color);
+            ui.weak(&ip);
+        });
+        let who = match activity::presence(data.and_then(|metrics| metrics.info.as_ref())) {
+            activity::Presence::SignedIn(user) => format!("{user} signed in"),
+            activity::Presence::Locked(user) => format!("{user} · screen locked"),
+            activity::Presence::NoOne => "No one signed in".into(),
+            activity::Presence::Unknown => "User unknown".into(),
+        };
+        ui.label(RichText::new(format!("{badge} · {who}")).color(badge_color)).on_hover_text("Working and Idle describe resource activity. Keyboard and mouse idle time is unavailable to this agentless monitor.");
+        ui.add_space(6.0);
+        live_cards::detail_charts(ui, host);
+        if let Some(data) = data {
+            ui.separator();
+            ui.heading("Endpoint facts");
+            ui.columns(2, |columns| {
+                ui::theme::card(&mut columns[0], |card| {
+                    if let Some(info) = data.info.as_ref() {
+                        card.label(format!(
+                            "Windows: {}",
+                            if info.os.is_empty() {
+                                "Not available"
+                            } else {
+                                &info.os
+                            }
+                        ));
+                        card.label(format!(
+                            "Model: {}",
+                            if info.model.is_empty() {
+                                "Not available"
+                            } else {
+                                &info.model
+                            }
+                        ));
+                        card.label(format!(
+                            "Uptime: {} days {} hours",
+                            info.uptime_min / 1440,
+                            (info.uptime_min % 1440) / 60
+                        ));
+                        card.label(format!(
+                            "Battery: {}",
+                            info.battery
+                                .map(|v| format!("{v}%"))
+                                .unwrap_or_else(|| "Not available".into())
+                        ));
+                        card.label("Signed-in sessions:");
+                        for session in &info.sessions {
+                            card.label(format!(
+                                "{} · {}",
+                                session.user,
+                                if session.locked {
+                                    "screen locked"
+                                } else {
+                                    "signed in"
+                                }
+                            ));
+                        }
+                    } else {
+                        card.label("Endpoint facts are not available.");
+                    }
+                });
+                ui::theme::card(&mut columns[1], |card| {
+                    card.heading("Volumes");
+                    for volume in &data.volumes {
+                        let used = volume.size.saturating_sub(volume.free);
+                        let percent = if volume.size > 0 {
+                            used as f32 / volume.size as f32
+                        } else {
+                            0.0
+                        };
+                        card.label(format!(
+                            "{} · {} used of {}",
+                            volume.name,
+                            fmt_bytes(used),
+                            fmt_bytes(volume.size)
+                        ));
+                        card.add(
+                            egui::ProgressBar::new(percent.clamp(0.0, 1.0))
+                                .text(format!("{:.0}%", percent * 100.0)),
+                        );
+                    }
+                });
+            });
+            ui.separator();
+            ui.heading("Network adapters");
+            egui::Grid::new("live_detail_nics")
+                .striped(true)
+                .show(ui, |ui| {
+                    for heading in ["Adapter", "down", "up", "Link speed"] {
+                        ui.strong(heading);
+                    }
+                    ui.end_row();
+                    for nic in &data.nics {
+                        ui.label(&nic.name);
+                        ui.label(fmt_rate(nic.rx_bps));
+                        ui.label(fmt_rate(nic.tx_bps));
+                        ui.label(if nic.link_bits > 0 {
+                            format!("{} Mbps", nic.link_bits / 1_000_000)
+                        } else {
+                            "Not available".into()
+                        });
+                        ui.end_row();
+                    }
+                });
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.heading("Processes");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.live_process_filter)
+                        .hint_text("Filter process name"),
+                );
+                egui::ComboBox::from_label("Sort by")
+                    .selected_text(&self.live_process_sort)
+                    .show_ui(ui, |ui| {
+                        for sort in ["CPU", "Memory", "I/O"] {
+                            ui.selectable_value(&mut self.live_process_sort, sort.into(), sort);
+                        }
+                    });
+            });
+            let query = self.live_process_filter.to_ascii_lowercase();
+            let mut processes: Vec<_> = data
+                .processes
+                .iter()
+                .filter(|p| query.is_empty() || p.name.to_ascii_lowercase().contains(&query))
+                .collect();
+            match self.live_process_sort.as_str() {
+                "Memory" => processes.sort_by_key(|p| std::cmp::Reverse(p.mem)),
+                "I/O" => processes.sort_by_key(|p| std::cmp::Reverse(p.io_bps)),
+                _ => processes
+                    .sort_by(|a, b| b.cpu.unwrap_or(-1.0).total_cmp(&a.cpu.unwrap_or(-1.0))),
+            }
+            TableBuilder::new(ui)
+                .striped(true)
+                .resizable(true)
+                .column(Column::auto())
+                .column(Column::remainder())
+                .column(Column::auto())
+                .column(Column::auto())
+                .column(Column::auto())
+                .column(Column::auto())
+                .header(24.0, |mut header| {
+                    for title in ["PID", "Process", "CPU", "Memory", "I/O", "Action"] {
+                        header.col(|ui| {
+                            ui.strong(title);
+                        });
+                    }
+                })
+                .body(|body| {
+                    body.rows(24.0, processes.len(), |mut row| {
+                        let process = processes[row.index()];
+                        row.col(|ui| {
+                            ui.label(process.pid.to_string());
+                        });
+                        row.col(|ui| {
+                            ui.label(&process.name);
+                        });
+                        row.col(|ui| {
+                            ui.label(
+                                process
+                                    .cpu
+                                    .map(|value| format!("{value:.1}%"))
+                                    .unwrap_or_else(|| "Not available".into()),
+                            );
+                        });
+                        row.col(|ui| {
+                            ui.label(fmt_bytes(process.mem));
+                        });
+                        row.col(|ui| {
+                            ui.label(fmt_rate(process.io_bps));
+                        });
+                        row.col(|ui| {
+                            if ui.small_button("End task").clicked() {
+                                end_choice = Some((ip.clone(), process.pid.to_string()));
+                            }
+                        });
+                    });
+                });
+        } else if let Some(error) = host.error.as_deref() {
+            ui.colored_label(ORANGE, error);
+        }
+        self.tick_live(ctx, std::slice::from_ref(&ip));
+        if let Some((ip, pid)) = end_choice {
+            let target = self
+                .winrm_targets()
+                .get(&ip)
+                .cloned()
+                .unwrap_or_else(|| ip.clone());
+            self.ask(
+                format!(
+                    "End process PID {} on {}? Unsaved work in that process may be lost.",
+                    pid, ip
+                ),
+                move |app| {
+                    app.bulk_on(vec![ip], "End process", true, move |c, host| {
+                        ops::end_process(c, host, &target, &pid)
+                    });
+                },
+            );
+        }
+    }
+
+    #[cfg(any())]
+    fn ui_live_monitor_legacy(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let selected_ips = self.selected_ips();
         let selected_set: HashSet<String> = selected_ips.iter().cloned().collect();
         let manageable: Vec<String> = self
@@ -3342,10 +3872,7 @@ impl App {
                 return;
             }
             if self.tab == Tab::Monitoring {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-                    .show(ui, |ui| self.ui_endpoint_monitoring(ctx, ui));
+                self.ui_endpoint_monitoring(ctx, ui);
                 return;
             }
             if self.tab == Tab::Actions {
@@ -4729,8 +5256,8 @@ impl App {
             let mut open = true;
             let mut add = false;
             let mut add_scan = false;
-            egui::Window::new("Add IPs (bulk)").title_bar(false).collapsible(false).default_width(420.0).show(ctx, |ui| {
-                let (minimize, close) = dialog_titlebar(ui, "Add IPs (bulk)");
+            egui::Window::new("Add IPs").title_bar(false).collapsible(false).default_width(420.0).show(ctx, |ui| {
+                let (minimize, close) = dialog_titlebar(ui, "Add IPs");
                 if minimize { self.minimized_windows.insert("addips".into()); }
                 if close { open = false; }
                 ui.label("One per line or comma separated. Supports 192.0.2.20, 10.0.0.5-40, 192.0.2.0/24");

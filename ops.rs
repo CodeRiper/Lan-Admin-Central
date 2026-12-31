@@ -56,7 +56,7 @@ pub const IS_WINDOWS: bool = cfg!(windows);
 
 fn unsupported(ip: &str, action: &str) -> ActionResult {
     ActionResult::new(ip, action, false, "Windows-only action").hint(Some(
-        "This action uses Windows tools (msg/query/logoff/schtasks/WMI). Run LAN Admin Central on a Windows PC for it. On this OS scanning, Restart/Shutdown/Abort (needs 'net' from Samba), Wake-on-LAN and NetBIOS work."
+        "This action uses Windows tools (msg/query/logoff/schtasks/WMI). Run LAN Admin on a Windows PC for it. On this OS scanning, Restart/Shutdown/Abort (needs 'net' from Samba), Wake-on-LAN and NetBIOS work."
             .to_string(),
     ))
 }
@@ -763,7 +763,7 @@ pub fn explain(raw: &str) -> Option<String> {
         || l.contains("alternate network credentials (windows error 2)")
         || l.contains("alternate network credentials (windows error 3)")
     {
-        h("LAN Admin Central could not locate the local Windows command executable. This is a problem on the administrator PC, not a rejected target password.")
+        h("LAN Admin could not locate the local Windows command executable. This is a problem on the administrator PC, not a rejected target password.")
     } else if l.contains("alternate network credentials (windows error 87)") {
         h("Windows rejected the local credential-process arguments. Put only the account name in Username, and use Domain / PC name for the domain or target computer name.")
     } else if l.contains("alternate network credentials (windows error 1326)") {
@@ -4027,7 +4027,7 @@ fn open_remote_mmc(
                 result
             } else {
                 ActionResult::new(ip, label, false, format!("Could not start {} elevated", label))
-                    .hint(Some(if elevated.text.trim().is_empty() { "Windows requires elevation to open this console. Approve the Windows UAC prompt or run LAN Admin Central as administrator.".to_string() } else { format!("The elevation request failed or was declined: {}", first_line(&elevated.text)) }))
+                    .hint(Some(if elevated.text.trim().is_empty() { "Windows requires elevation to open this console. Approve the Windows UAC prompt or run LAN Admin as administrator.".to_string() } else { format!("The elevation request failed or was declined: {}", first_line(&elevated.text)) }))
                     .raw(elevated.text)
             }
         }
@@ -4037,7 +4037,7 @@ fn open_remote_mmc(
             false,
             format!("Could not start {} with the selected credential profile", label),
         )
-        .hint(Some("Run LAN Admin Central elevated, then retry. The app will preserve the selected network profile for the console; local elevation and target permissions are separate.".to_string()))
+        .hint(Some("Run LAN Admin elevated, then retry. The app will preserve the selected network profile for the console; local elevation and target permissions are separate.".to_string()))
         .raw(e.to_string()),
         Err(e) => ActionResult::new(ip, label, false, format!("Could not start {}", label))
             .hint(Some(e.to_string())),
@@ -6897,7 +6897,7 @@ foreach($h in @(__HOSTS__)) {
             } else if o.text.contains("LAC_IPC_OK:")
                 && (o.text.contains("1223") || o.text.to_lowercase().contains("invalid for"))
             {
-                "The selected host profile authenticated to IPC$, then Windows requested another credential for C$. That prompt was canceled; LAN Admin Central did not switch to your laptop's signed-in account. Confirm the target account is allowed to use its administrative share and review the target's remote UAC policy.".to_string()
+                "The selected host profile authenticated to IPC$, then Windows requested another credential for C$. That prompt was canceled; LAN Admin did not switch to your laptop's signed-in account. Confirm the target account is allowed to use its administrative share and review the target's remote UAC policy.".to_string()
             } else if o.text.contains("LAC_IPC_OK:") {
                 "The selected host profile authenticated to IPC$, but the target denied the C$ administrative share. This indicates share authorization or target policy, not fallback to your laptop account.".to_string()
             } else {

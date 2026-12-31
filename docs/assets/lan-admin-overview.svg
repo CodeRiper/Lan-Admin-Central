@@ -9,7 +9,7 @@
   <rect width="1280" height="760" rx="28" fill="url(#bg)"/>
   <circle cx="1120" cy="100" r="170" fill="#14445a" opacity=".18"/><circle cx="130" cy="650" r="200" fill="#173d50" opacity=".16"/>
   <g font-family="Segoe UI, Inter, Arial, sans-serif">
-    <text x="56" y="58" fill="#67d9ea" font-size="14" letter-spacing="2.4">LAN ADMIN · v0.5.10</text>
+    <text x="56" y="58" fill="#67d9ea" font-size="14" letter-spacing="2.4">LAN ADMIN CENTRAL · v0.5.11</text>
     <text x="56" y="111" fill="#edf5ff" font-size="34" font-weight="650">Apps &amp; software management</text>
     <text x="56" y="145" fill="#93a8c4" font-size="16">One selected endpoint set · reviewed per-host outcomes · demo values only</text>
     <rect x="56" y="184" width="1168" height="92" rx="18" fill="#11243a" stroke="#29415d" filter="url(#shadow)"/>

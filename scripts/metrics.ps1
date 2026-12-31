@@ -44,6 +44,29 @@ try {
     $read = [uint64]$disk.DiskReadBytesPersec
     $write = [uint64]$disk.DiskWriteBytesPersec
   }
+  $info = Try-Q 'info' {
+    $query = "SELECT * FROM Win32_Process WHERE Name='explorer.exe' OR Name='LogonUI.exe'"
+    $shells = @(Get-CimInstance -CimSession $session -Query $query -OperationTimeoutSec 8)
+    $lockedIds = @($shells | Where-Object { $_.Name -eq 'LogonUI.exe' } | ForEach-Object { $_.SessionId })
+    $users = @($shells | Where-Object { $_.Name -eq 'explorer.exe' } |
+      Sort-Object SessionId -Unique | ForEach-Object {
+        $owner = Invoke-CimMethod -CimSession $session -InputObject $_ -MethodName GetOwner -OperationTimeoutSec 8
+        if ($owner.User) {
+          @{ user = "$($owner.Domain)\$($owner.User)"; session_id = [uint32]$_.SessionId
+             locked = [bool]($lockedIds -contains $_.SessionId) }
+        }
+      })
+    $battery = Q 'Win32_Battery' | Select-Object -First 1
+    $charge = $null
+    if ($battery) { $charge = [int][math]::Min(100, $battery.EstimatedChargeRemaining) }
+    @{
+      os = [string]$os.Caption
+      model = "$($cs.Manufacturer) $($cs.Model)".Trim()
+      uptime_min = [uint64][math]::Max(0, ($os.LocalDateTime - $os.LastBootUpTime).TotalMinutes)
+      battery = $charge
+      sessions = @($users | Where-Object { $_ })
+    }
+  }
   Send-Lac @{ data = @{
     cpu = $cpu
     mem_total_kb = [uint64]$os.TotalVisibleMemorySize
@@ -53,6 +76,7 @@ try {
     nics = @($nics | Where-Object { $_ })
     processes = @($procs | Where-Object { $_ })
     errors = $errors.ToArray()
+    info = $info
   } }
 } catch {
   Send-Lac @{ error = $_.Exception.Message }

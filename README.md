@@ -41,6 +41,13 @@ LAN Admin Central brings network discovery, device inventory, and selected remot
 - Inspect services and event logs, or open Windows management consoles.
 - Run a Remote PowerShell command after confirmation when the account and target policy allow it.
 - Diagnose connectivity and management access.
+- Endpoint Monitoring explains which PC, user, application, and event occurred, with Activity, Applications, Users, and Collection health views.
+
+### What changed in v0.5.11
+
+- Live Monitor classifies recent endpoint activity as Measuring, Idle, Working, or Under strain and shows signed-in, locked, or unknown presence separately.
+- Event classification now checks the Windows provider as well as the event ID, avoiding misleading Security-SPP, Kernel-Processor-Power, and routine NTFS incidents.
+- Repeated events are grouped, inferred users are labelled, routine error reports are hidden by default, and CSV export contains only the filtered rows.
 
 ### Run authorized support actions
 

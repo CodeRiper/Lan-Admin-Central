@@ -5,7 +5,7 @@ pub fn app_icon() -> egui::IconData {
     let mut rgba = vec![0u8; (n * n * 4) as usize];
     let bg = [10u8, 18, 32, 255];
     let cyan = [53u8, 211, 232, 255];
-    let blue = [32u8, 105, 145, 255];
+    let blue = [31u8, 117, 153, 255];
     for y in 0..n {
         for x in 0..n {
             let dx = if x < 8 {
@@ -27,15 +27,28 @@ pub fn app_icon() -> egui::IconData {
             }
         }
     }
-    draw_icon_line(&mut rgba, n, (20.0, 23.0), (43.0, 19.0), blue, 3.0);
-    draw_icon_line(&mut rgba, n, (20.0, 25.0), (31.0, 45.0), blue, 3.0);
-    draw_icon_line(&mut rgba, n, (42.0, 23.0), (33.0, 44.0), blue, 3.0);
-    for (cx, cy) in [(18.0, 21.0), (45.0, 17.0), (32.0, 47.0)] {
+    // LAN Admin mark: a central hub connected to four endpoint nodes.
+    for (a, b) in [
+        ((32.0, 32.0), (32.0, 15.0)),
+        ((32.0, 32.0), (15.0, 32.0)),
+        ((32.0, 32.0), (49.0, 32.0)),
+        ((32.0, 32.0), (32.0, 49.0)),
+    ] {
+        draw_icon_line(&mut rgba, n, a, b, blue, 3.0);
+    }
+    for (cx, cy) in [(32.0, 13.0), (13.0, 32.0), (51.0, 32.0), (32.0, 51.0)] {
         for y in 0..n {
             for x in 0..n {
                 if (x as f32 - cx).powi(2) + (y as f32 - cy).powi(2) <= 7.0f32.powi(2) {
                     put_pixel(&mut rgba, n, x, y, cyan);
                 }
+            }
+        }
+    }
+    for y in 0..n {
+        for x in 0..n {
+            if (x as f32 - 32.0).powi(2) + (y as f32 - 32.0).powi(2) <= 7.0f32.powi(2) {
+                put_pixel(&mut rgba, n, x, y, cyan);
             }
         }
     }

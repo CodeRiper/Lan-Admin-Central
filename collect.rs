@@ -37,6 +37,22 @@ pub struct Proc {
 }
 
 #[derive(Deserialize, Clone, Debug)]
+pub struct UserSession {
+    pub user: String,
+    pub session_id: u32,
+    pub locked: bool,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct HostInfo {
+    pub os: String,
+    pub model: String,
+    pub uptime_min: u64,
+    pub battery: Option<u8>,
+    pub sessions: Vec<UserSession>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
 pub struct Metrics {
     pub cpu: Option<f32>,
     pub mem_total_kb: u64,
@@ -48,6 +64,8 @@ pub struct Metrics {
     pub nics: Vec<Nic>,
     pub processes: Vec<Proc>,
     pub errors: Vec<String>,
+    #[serde(default)]
+    pub info: Option<HostInfo>,
 }
 
 impl Metrics {
@@ -129,7 +147,7 @@ pub fn metrics(creds: &Creds, ip: &str, name: &str) -> Result<Metrics, String> {
             .collect();
         return Ok(Metrics { cpu: None, mem_total_kb: 0, mem_free_kb: 0, disk_active: None,
             disk_read_bps: None, disk_write_bps: None, volumes: Vec::new(), nics: Vec::new(),
-            processes, errors: vec!["Linux/Unix process snapshot only; CPU, disk, and network metrics are unavailable in the SSH process provider.".into()] });
+            processes, errors: vec!["Linux/Unix process snapshot only; CPU, disk, and network metrics are unavailable in the SSH process provider.".into()], info: None });
     }
     const SCRIPT: &str = include_str!("scripts/metrics.ps1");
     let run = |target: &str| {
