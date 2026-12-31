@@ -1,4 +1,4 @@
-# LAN Admin
+# LAN Admin Central
 
 ### A clearer way to discover, inspect, and administer authorized LAN devices.
 
@@ -6,13 +6,13 @@
 
 [Visit the product website](https://coderiper.github.io/Lan-Admin-Central/) · [Download the latest Windows build](https://github.com/CodeRiper/Lan-Admin-Central/releases/latest) · [Browse all features](https://coderiper.github.io/Lan-Admin-Central/features.html)
 
-Current release: [v0.5.10](CHANGELOG.md). It includes the LAN Admin name and shared network logo, plus the four sanitized screenshots shown below.
+Website gallery updated with the latest supplied application captures. Private details are masked.
 
-![Real LAN Admin inventory screen with fictionalized device identifiers](docs/assets/app-device-inventory.png)
+![Real LAN Admin Central inventory screen with fictionalized device identifiers](docs/assets/lan-admin-ui-activity.png)
 
-These are real captures of LAN Admin. Network addresses, hostnames, usernames, MAC addresses, local profile paths, and target labels were replaced with fictional demo values before publication. See the [full screenshot gallery](https://coderiper.github.io/Lan-Admin-Central/screenshots.html).
+These are application captures with private values masked. Network addresses, hostnames, usernames, MAC addresses, local profile paths, and target labels were replaced with fictional demo values before publication. See the [full screenshot gallery](https://coderiper.github.io/Lan-Admin-Central/screenshots.html).
 
-LAN Admin brings network discovery, device inventory, and selected remote support actions into one Windows desktop workspace. It is designed for IT administrators working on networks they own or are explicitly authorized to manage.
+LAN Admin Central brings network discovery, device inventory, and selected remote support actions into one Windows desktop workspace. It is designed for IT administrators working on networks they own or are explicitly authorized to manage.
 
 ## Product pages
 
@@ -57,7 +57,7 @@ LAN Admin brings network discovery, device inventory, and selected remote suppor
 - Quick Command app actions now use the selected endpoint set, confirm the target count, and return results for each device.
 - Installed application rows include **Open all** and **Close all** actions for the selected endpoints.
 - Software Management scans the selected PCs, supports MSI and vendor EXE deployment, and can uninstall a chosen MSI application across the selected hosts.
-- This v0.5.10 release changes the visible name to LAN Admin, updates the app and website logo, and adds the four sanitized screenshots above.
+- The website and README show the updated application captures with private details masked.
 
 Installed software inventory is collected from one selected host at a time in Quick Command. Software Management scans the selected endpoint set for uninstall inventory. Remote success still depends on target permissions, management services, and an interactive user for visible app windows.
 
@@ -66,21 +66,15 @@ The application does **not** provide remote desktop, screen viewing, or unattend
 Quick Command supports multi-device app launch, close, browser, URL/search, and text workflows for selected endpoints. Visible windows require an interactive signed-in user on each target. Browser settings, website behavior, and policy can block autoplay; the application can request autoplay but cannot guarantee video playback.
 
 <details>
-<summary>More sanitized application screenshots</summary>
+<summary>More application screenshots</summary>
 
-![Quick Command window with fictional target and app values](docs/assets/app-quick-command.png)
+![Quick Command with private values hidden](docs/assets/lan-admin-ui-quick-command.png)
 
-![Computer Management console with demo target label](docs/assets/app-computer-management.png)
+![Audit timeline with private values hidden](docs/assets/lan-admin-ui-audit.png)
 
-![Empty LAN Admin state with a mock subnet and operator](docs/assets/app-empty-state.png)
+![Event details with private values hidden](docs/assets/lan-admin-ui-events.png)
 
-![LAN Admin activity log with private event text hidden](docs/assets/app-activity-log.png)
-
-![LAN Admin network map with private endpoint labels hidden](docs/assets/app-network-map.png)
-
-![LAN Admin Live Monitor with a demo endpoint](docs/assets/app-live-monitor.png)
-
-![LAN Admin Remote Action Center with a demo endpoint](docs/assets/app-remote-actions.png)
+![Workspace windows with private values hidden](docs/assets/lan-admin-ui-windows.png)
 
 </details>
 
